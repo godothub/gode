@@ -58,6 +58,12 @@ func run_tests() -> void:
 		check(instance.has_method("get_value"), "Compiled script could not load its dependency")
 		if instance.has_method("get_value"):
 			check(instance.call("get_value") == 42, "Imported module returned the wrong value")
+			# The compiler shares V8 with live scripts. Releasing its temporary
+			# objects must preserve both the script instance and its module.
+			var rebuilt := compile_project(true)
+			check(rebuilt.get("ok", false) and not rebuilt.get("cached", true), "Full rebuild failed")
+			check(compile_project().get("cached", false), "Rebuild did not preserve the compiler cache")
+			check(instance.call("get_value") == 42, "Rebuild invalidated a live script or its import")
 		instance.free()
 	write_file("res://ignored/dep.ts", "export const value = 43;")
 	result = compile_project()

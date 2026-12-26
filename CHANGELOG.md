@@ -8,6 +8,7 @@
 - Corrected dimensions and field of view for off-center frustums and orthographic projections.
 - Fixed `looking_at()` when the target direction is parallel to the up vector.
 - Fixed hue shifts when increasing the OKHSL saturation of gray colors.
+- Reduced memory use after full TypeScript project builds.
 
 ## 2.4.9
 
