@@ -206,11 +206,14 @@ func _verify_resource_script_reload() -> bool:
 		_fail("Resource script reload with state preservation failed")
 		return false
 	constructed.append_array(resource_script.call("call_static", "takeConstructed"))
+	if resource_script.call("call_static", "initializationCount") != initial_count * 2:
+		_fail("Compatible initializer was executed again on a live Resource")
+		return false
 	if resource_script.call("call_static", "constructionCount") != initial_count * 3:
 		_fail("Reload included same-class Resources created during its constructors")
 		return false
 	for index in range(resources.size()):
-		if resources[index].get("label") != index + 1 or resources[index].get("child") != children[index]:
+		if not resources[index].call("sameReceiver") or resources[index].get("label") != index + 1 or resources[index].get("child") != children[index]:
 			_fail("Resource reload did not preserve exported state and child identity")
 			return false
 	_detach_reload_resources(constructed)

@@ -885,9 +885,7 @@
 			statement.name && statement.name.text === exportedName);
 	}
 
-	function isGodotScriptClass(tsApi, program, sourcePath) {
-		const sourceFile = program.getSourceFile(sourcePath);
-		const classNode = sourceFile && findDefaultClass(tsApi, sourceFile);
+	function isGodotScriptClass(tsApi, program, classNode) {
 		if (!classNode) {
 			return false;
 		}
@@ -935,7 +933,71 @@
 		}).sort(([left], [right]) => left.localeCompare(right));
 	}
 
-	function createProjectModuleSpecifierTransformer(tsApi, sourcePath, context, config, preserveSignals, argumentCounts) {
+	// Use the checked program, not transpileModule's isolated syntax tree. A
+	// type-only dependency can change the shape without changing this source.
+	function reloadMetadata(ts, program, path) {
+		const checker = program.getTypeChecker();
+		const result = new Map();
+		const unknown = Symbol();
+		// Bound expansion even for large branching or recursive project types.
+		let remaining, dependsOnClass;
+		function signature(type, stack = []) {
+			if (type?.isThisType) type = type.getConstraint();
+			if (--remaining < 0 || !type || stack.length > 16 || type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown |
+					ts.TypeFlags.TypeParameter | ts.TypeFlags.Conditional | ts.TypeFlags.IndexedAccess)) throw unknown;
+			if (stack.includes(type)) return ["ref", stack.indexOf(type)];
+			const child = t => signature(t, [...stack, type]);
+			if (type.isUnionOrIntersection()) return [type.flags, type.types.map(child)];
+			const label = checker.typeToString(type, undefined, ts.TypeFormatFlags.NoTruncation);
+			if (!(type.flags & ts.TypeFlags.Object)) return label;
+			const declaration = type.symbol?.declarations?.[0];
+			const source = declaration && normalizePath(declaration.getSourceFile().fileName);
+			// A project class is recreated when its module is evaluated again.
+			// Plain JS objects keep the old prototype, unlike attached Godot scripts.
+			if (declaration && (ts.isClassDeclaration(declaration) || ts.isClassExpression(declaration)) &&
+					!declaration.getSourceFile().isDeclarationFile && !isGodotScriptClass(ts, program, declaration)) {
+				dependsOnClass = true;
+			}
+			if (declaration && (ts.isClassDeclaration(declaration) || source.includes("/addons/gode/types/") ||
+					program.isSourceFileDefaultLibrary(declaration.getSourceFile()) || source.includes("/tsc/lib/lib."))) {
+				return [source, label, checker.getTypeArguments(type).map(child)];
+			}
+			const calls = type.getCallSignatures().map(sig => [
+				sig.parameters.map(p => child(checker.getTypeOfSymbolAtLocation(p, p.valueDeclaration))),
+				child(sig.getReturnType())
+			]);
+			const fields = checker.getPropertiesOfType(type).map(p => [p.name, !!(p.flags & ts.SymbolFlags.Optional),
+				child(checker.getTypeOfSymbolAtLocation(p, p.valueDeclaration || declaration))]);
+			return [label, calls, fields, checker.getIndexInfosOfType(type).map(i => [child(i.keyType), child(i.type)])];
+		}
+		const file = program.getSourceFile(path);
+		for (const node of file.statements) {
+			if (!ts.isClassDeclaration(node) || !isGodotScriptClass(ts, program, node)) continue;
+			const info = { owner: path + ":" + (node.name?.text || "default"), private: false, fields: [] };
+			const members = node.members.flatMap(m => ts.isConstructorDeclaration(m) ?
+				m.parameters.filter(p => ts.isParameterPropertyDeclaration(p, m)) : [m]);
+			for (const m of members) {
+				if (m.modifiers?.some(x => x.kind === ts.SyntaxKind.StaticKeyword || x.kind === ts.SyntaxKind.DeclareKeyword)) continue;
+				if (m.name && ts.isPrivateIdentifier(m.name)) info.private = true;
+				if ((!ts.isPropertyDeclaration(m) && !ts.isParameter(m)) ||
+						!(ts.isIdentifier(m.name) || ts.isStringLiteral(m.name))) continue;
+				if (m.type && ts.isTypeReferenceNode(m.type) && m.type.typeName.text === "Signal" && !m.initializer) continue;
+				let shape = null;
+				remaining = 512;
+				dependsOnClass = false;
+				try {
+					shape = JSON.stringify(signature(checker.getTypeAtLocation(m)));
+				} catch (error) {
+					if (error !== unknown) throw error;
+				}
+				info.fields.push(dependsOnClass ? [m.name.text, shape, true] : [m.name.text, shape]);
+			}
+			result.set(node.pos, info);
+		}
+		return result;
+	}
+
+	function createProjectModuleSpecifierTransformer(tsApi, sourcePath, context, config, metadata, argumentCounts) {
 		const baseHost = createBaseHost(context, tsApi);
 
 		return (transformContext) => {
@@ -970,12 +1032,40 @@
 				return declaration;
 			}
 
+			function reloadMember(member, info) {
+				if (!tsApi.isPropertyDeclaration(member) ||
+						(!member.initializer && !transformContext.getCompilerOptions().useDefineForClassFields) ||
+						member.modifiers?.some(x => x.kind === tsApi.SyntaxKind.StaticKeyword ||
+							x.kind === tsApi.SyntaxKind.AbstractKeyword || x.kind === tsApi.SyntaxKind.DeclareKeyword) ||
+						!info.fields.some(([name]) => name === member.name.text)) return member;
+				const key = factory.createStringLiteral(member.name.text);
+				const runtime = factory.createPropertyAccessExpression(factory.createIdentifier("globalThis"), "__gode_reload");
+				const lookup = method => factory.createCallExpression(factory.createPropertyAccessExpression(runtime, method),
+					undefined, [factory.createThis(), key]);
+				const init = factory.createConditionalExpression(factory.createLogicalAnd(runtime, lookup("has")),
+					undefined, lookup("get"), undefined, member.initializer || factory.createVoidZero());
+				return factory.updatePropertyDeclaration(member, member.modifiers, member.name,
+					member.questionToken || member.exclamationToken, member.type, init);
+			}
+
 			function visit(node) {
 				// Record metadata on the actual default class, including local exports
 				// and anonymous classes, before any user static initializer can construct it.
 				// The native Resource constructor uses this to attach the script to
 				// the existing JS object instead of invoking its constructor again.
-				if (node === defaultClass) {
+				const isDefault = node === defaultClass;
+				const info = tsApi.isClassDeclaration(node) && metadata.get(node.pos);
+				if (info) {
+					const descriptor = factory.createPropertyDeclaration(
+						[factory.createModifier(tsApi.SyntaxKind.StaticKeyword)],
+						factory.createComputedPropertyName(factory.createCallExpression(
+							factory.createPropertyAccessExpression(factory.createIdentifier("Symbol"), "for"),
+							undefined, [factory.createStringLiteral("__gode.reload__")])),
+						undefined, undefined, factory.createStringLiteral(JSON.stringify(info)));
+					node = factory.updateClassDeclaration(node, node.modifiers, node.name, node.typeParameters,
+						node.heritageClauses, [descriptor, ...node.members.map(m => reloadMember(m, info))]);
+				}
+				if (isDefault) {
 					const hasBase = node.heritageClauses &&
 						node.heritageClauses.some(clause => clause.token === tsApi.SyntaxKind.ExtendsKeyword);
 					const marker = factory.createPropertyDeclaration(
@@ -986,7 +1076,7 @@
 						undefined, undefined, factory.createStringLiteral(sourcePath));
 					// Signal annotations are native declarations only on actual Godot
 					// subclasses. Ordinary TypeScript classes keep their field semantics.
-					const members = preserveSignals ? node.members.map(preserveNativeSignal) : node.members;
+					const members = info ? node.members.map(preserveNativeSignal) : node.members;
 					const counts = factory.createPropertyDeclaration(
 						[factory.createModifier(tsApi.SyntaxKind.StaticKeyword)],
 						factory.createComputedPropertyName(factory.createCallExpression(
@@ -1127,7 +1217,7 @@
 					reportDiagnostics: true,
 					transformers: {
 						before: [createProjectModuleSpecifierTransformer(tsApi, sourcePath, context, config,
-							isGodotScriptClass(tsApi, program, sourcePath), scriptMethodArgumentCounts(tsApi, program, sourcePath))]
+							reloadMetadata(tsApi, program, sourcePath), scriptMethodArgumentCounts(tsApi, program, sourcePath))]
 					}
 				});
 				outputs.push({

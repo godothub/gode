@@ -6,6 +6,7 @@
 namespace gode {
 
 bool ensure_typescript_script_compiled(const godot::String &p_source_path, godot::String *r_compiled_path = nullptr, bool *r_retryable_failure = nullptr);
+godot::String typescript_module_file(const godot::String &p_source_path);
 
 } // namespace gode
 

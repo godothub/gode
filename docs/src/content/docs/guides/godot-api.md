@@ -86,3 +86,15 @@ export default class Mover extends Node3D {
 ```
 
 Explicit construction makes intent clear and keeps TypeScript diagnostics useful.
+
+## Hot reload and object identity
+
+After a successful `reload(true)` on a script resource, existing references to a Godot object with that script attached still compare equal with `===`. Prototype methods update in place. Use the updated class for `instanceof`. Objects remain valid Map keys and Set members. Objects created in JS without an attached script do not participate.
+
+Compatible fields skip their initializers. The constructor runs again, then the runtime restores retained values and references. Ordinary fields with incompatible or unknown types reset with a warning. Use `reload(false)` to reinitialize fields on the same object.
+
+Fields that hold instances of ordinary project classes, including instances in containers, reset when the module declaring the field runs again. This prevents calls to obsolete prototype methods. Store data that needs to survive reloads in primitives or plain objects with interface types.
+
+Connected arrow functions keep their original bodies. To update behavior, call a prototype method such as `this.method()` from the arrow function. Avoid connecting the same signal repeatedly in a constructor.
+
+Native private instance members such as `#count` anywhere in the inheritance chain require a restart. TypeScript `private` fields can reload. If construction fails, the runtime attempts to restore related scripts and instances. Edit the script or a dependency to retry. Signal emissions, connection changes and mutations inside retained containers can persist.

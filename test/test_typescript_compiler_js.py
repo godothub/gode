@@ -447,6 +447,43 @@ class TypeScriptCompilerScriptTests(unittest.TestCase):
 			"""
 		)
 
+	def test_runtime_preserves_wrapper_identity_and_isolates_failed_groups(self):
+		subprocess.run(["node", "--experimental-vm-modules", "--expose-gc", str(ROOT / "test/hot_reload.cjs")],
+			cwd=ROOT, check=True, capture_output=True, text=True)
+
+	def test_reload_fields_follow_nested_type_only_dependencies(self):
+		self.run_compiler_fixture(r"""
+			const assert = require('node:assert/strict');
+			function compile(type) {
+				const result = runCompiler(new Map([
+					["res://addons/gode/types/godot.d.ts", godotSignalTypes],
+					["res://scripts/types.ts", "export interface Column { height: " + type + " }"],
+					["res://scripts/root.ts", `import type {Column} from './types';
+						import {Resource, type Signal} from 'godot';
+						class Middle extends Resource { #hidden = 1; private x = 2; }
+						class Other { field = 1; }
+						export default class Root extends Middle {
+							items = new Map<string, Column>();
+							flag = false;
+							sig!: Signal<() => void>;
+							unknown!: unknown;
+						}`]
+				]));
+				assertOk(result);
+				const code = result.outputs.find(o => o.source === 'res://scripts/root.ts').code;
+				assert.match(code, /__gode_reload/);
+				const classes = Array.from(code.matchAll(/Symbol\.for\("__gode.reload__"\)\]\s*=\s*(".*");/g),
+					m => JSON.parse(JSON.parse(m[1])));
+				assert.equal(classes.length, 2);
+				assert.equal(classes[0].private, true);
+				const fields = Object.fromEntries(classes[1].fields);
+				assert.equal(fields.unknown, null);
+				assert.ok(!('sig' in fields) && fields.flag && fields.items);
+				return fields.items;
+			}
+			assert.notEqual(compile("string"), compile("number"));
+		""")
+
 	def test_native_signal_declarations_preserve_binding_without_changing_other_fields(self):
 		self.run_compiler_fixture(
 			r"""

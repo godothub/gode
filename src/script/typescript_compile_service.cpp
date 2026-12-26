@@ -365,6 +365,10 @@ bool is_export_runtime_process() {
 
 } // namespace
 
+String typescript_module_file(const String &p_source_path) {
+	return ProjectSettings::get_singleton()->globalize_path(compiled_path_for_source_internal(p_source_path));
+}
+
 bool ensure_typescript_script_compiled(const String &p_source_path, String *r_compiled_path, bool *r_retryable_failure) {
 	if (r_retryable_failure) {
 		*r_retryable_failure = true;

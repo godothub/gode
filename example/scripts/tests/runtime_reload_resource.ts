@@ -2,6 +2,11 @@ import { Resource } from "godot";
 
 export default class RuntimeReloadResource extends Resource {
 	static constructions: number = 0;
+	static initializations = 0;
+	private identity: { self: RuntimeReloadResource; order: number } = { self: this, order: ++RuntimeReloadResource.initializations };
+
+	static initializationCount(): number { return this.initializations; }
+	sameReceiver(): boolean { return this.identity.self === this; }
 	static spawnChildren: boolean = true;
 	static constructed: RuntimeReloadResource[] = [];
 	static pendingDetach: Resource[] = [];

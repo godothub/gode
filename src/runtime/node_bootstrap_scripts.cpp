@@ -734,7 +734,251 @@ std::string commonjs_bootstrap_script() {
 }
 
 std::string esm_bootstrap_script() {
-	return "(function() {"
+	return R"GODE(
+(function() {
+const native = Symbol.for('__gode.cpp_binding__');
+function lineage(ctor) {
+  const chain = [];
+  while (ctor?.prototype && !Object.hasOwn(ctor.prototype, native)) {
+    chain.push(ctor);
+    ctor = Object.getPrototypeOf(ctor);
+  }
+  if (!chain.length || !ctor?.prototype) throw Error('Missing Gode native base');
+  return {chain, nativeBase: ctor};
+}
+
+// ObjectWrap always binds its newly allocated receiver. Intercept just the
+// native super() call so all derived initializers run on the existing wrapper.
+function reconstruct(ctor, receiver, owner) {
+  const {chain, nativeBase} = lineage(ctor);
+  const base = chain.at(-1);
+  const previous = Object.getPrototypeOf(receiver);
+  let consumed = false;
+  const bridge = new Proxy(nativeBase, {
+    construct(target, args, newTarget) {
+      if (consumed || newTarget !== ctor) return Reflect.construct(target, args, newTarget);
+      consumed = true;
+      Object.setPrototypeOf(base, nativeBase);
+      return receiver;
+    }
+  });
+  Object.setPrototypeOf(base, bridge);
+  try {
+    Object.setPrototypeOf(receiver, ctor.prototype);
+    if (new ctor(owner) !== receiver || !consumed) throw Error('Constructor replaced the Gode wrapper');
+    return receiver;
+  } catch (error) {
+    Object.setPrototypeOf(receiver, previous);
+    throw error;
+  } finally {
+    Object.setPrototypeOf(base, nativeBase);
+  }
+}
+const descriptor = Symbol.for('__gode.reload__');
+function describe(ctor) {
+  const {chain, nativeBase} = lineage(ctor), fields = new Map();
+  for (const cls of chain.reverse()) {
+    if (!Object.hasOwn(cls, descriptor)) throw Error('Missing reload metadata for ' + cls.name + ', rebuild and restart');
+    const info = JSON.parse(cls[descriptor]);
+    if (info.private) throw Error(info.owner + ' has native #private members, restart required');
+    for (const [name, shape, dependsOnClass] of info.fields) {
+      // Only retain values containing ordinary project class instances while
+      // their declaring module and its linked dependencies are still reused.
+      fields.set(name, shape && (dependsOnClass ? cls : info.owner + ':' + shape));
+    }
+  }
+  return {fields, nativeBase};
+}
+function check(oldClass, nextClass) {
+  if (describe(oldClass).nativeBase !== describe(nextClass).nativeBase)
+    throw Error('Native base changed, restart required');
+}
+const path = require('path'), vm = require('vm'), fs = require('fs');
+const blocked = new Set(), graph = new WeakMap(), rejected = new Map();
+const canonical = file => {
+  file = file.replace(/\?gode_gen=\d+$/, '');
+  if (file.startsWith('file://')) file = require('url').fileURLToPath(file);
+  if (!file.startsWith('res://') && !file.startsWith('user://')) file = path.normalize(file);
+  return file.replaceAll('\\', '/');
+};
+const source = (file, fallback) => blocked.has(file) && global.__gode_esm_source_cache.has(file)
+  ? global.__gode_esm_source_cache.get(file) : fallback();
+let groups, active;
+function reset() {
+  if (active) throw Error('Cannot invalidate modules during script reload');
+  groups = undefined;
+  blocked.clear();
+  rejected.clear();
+}
+function plan(entries) {
+  if (active) throw Error('Nested script reload');
+  const disk = new Map(), edges = new Map(), changes = new Set();
+  const cache = global.__gode_esm_source_cache;
+  function inspect(file) {
+    if (edges.has(file)) return;
+    const imports = new Set();
+    edges.set(file, imports);
+    const mod = global.__gode_esm_mod_cache.get(global.__gode_esm_generation + ':' + file);
+    for (const child of graph.get(mod) || []) imports.add(canonical(child.identifier));
+    let code;
+    try { code = fs.readFileSync(file, 'utf8'); } catch {}
+    disk.set(file, code);
+    if (cache.has(file) && code !== cache.get(file)) changes.add(file);
+    // Parse new static edges without evaluation. tsc rewrites project paths.
+    if (code && code !== cache.get(file)) {
+      const candidate = new vm.SourceTextModule(code, {identifier: file});
+      for (const spec of candidate.dependencySpecifiers) {
+        if (!spec.startsWith('./') && !spec.startsWith('../')) continue;
+        const scheme = file.match(/^(?:res|user):\/\//)?.[0];
+        const dep = scheme
+          ? scheme + path.posix.join(path.posix.dirname(file.slice(scheme.length)), spec)
+          : path.resolve(path.dirname(file), spec);
+        imports.add(canonical(dep));
+      }
+    }
+    for (const child of imports) inspect(child);
+  }
+  for (const item of entries) {
+    item.file = canonical(item.file);
+    inspect(item.file);
+    if (item.dirty) changes.add(item.file);
+    if (item.base) edges.get(item.file).add(canonical(item.base));
+  }
+  for (const item of entries) {
+    item.deps = new Set([item.file]);
+    for (const file of item.deps) for (const child of edges.get(file) || []) item.deps.add(child);
+  }
+  // Merge overlapping changes transitively, not merely shared utility imports.
+  groups = [];
+  const pending = new Set(entries.keys());
+  for (const [index, entry] of entries.entries()) {
+    if (!entry.root || !pending.has(index)) continue;
+    const members = new Set([index]), changed = new Set();
+    pending.delete(index);
+    for (const i of members) {
+      for (const file of entries[i].deps) {
+        if (!changes.has(file) || changed.has(file)) continue;
+        changed.add(file);
+        for (const j of pending) {
+          if (entries[j].deps.has(file)) { members.add(j); pending.delete(j); }
+        }
+      }
+    }
+    const files = [...members].map(i => entries[i].file);
+    const versions = new Map();
+    for (const i of members) for (const dep of entries[i].deps) versions.set(dep, disk.get(dep));
+    groups.push({members: [...members], files, versions, changed});
+  }
+  return groups.map(g => g.members);
+}
+function begin(index) {
+  const group = groups[index];
+  groups[index] = undefined;
+  // Include unchanged dependencies so fixing just an imported file permits a retry.
+  for (const file of group.files) {
+    const previous = rejected.get(file);
+    if (previous && previous.size === group.versions.size &&
+        [...previous].every(([dep, code]) => group.versions.has(dep) && group.versions.get(dep) === code)) return false;
+  }
+  active = {group, saved: new Map(), undo: new Map()};
+  for (const name of ['cache', 'mod_cache', 'source_cache', 'pending', 'pending_source', 'load_tokens']) {
+    const key = '__gode_esm_' + name;
+    active.saved.set(key, global[key]);
+    global[key] = new Map(global[key]);
+  }
+  for (const file of group.versions.keys()) {
+    if (group.changed.has(file) || group.versions.get(file) === global.__gode_esm_source_cache.get(file)) blocked.delete(file);
+  }
+  return true;
+}
+function finish(ok) {
+  const {saved, group} = active;
+  active = undefined;
+  for (const file of group.files) {
+    if (ok) rejected.delete(file);
+    else rejected.set(file, group.versions);
+  }
+  if (!ok) {
+    for (const [key, value] of saved) global[key] = value;
+    for (const file of group.changed) if (global.__gode_esm_source_cache.has(file)) blocked.add(file);
+  }
+}
+function snapshot(obj, id) {
+  active.undo.set(id, {obj, proto: Object.getPrototypeOf(obj), descriptors: Object.getOwnPropertyDescriptors(obj)});
+}
+function restore(obj, id) {
+  const record = active.undo.get(id);
+  if (!record || record.obj !== obj) return false;
+  try {
+    Object.setPrototypeOf(obj, record.proto);
+    for (const key of Reflect.ownKeys(obj)) {
+      if (!Object.hasOwn(record.descriptors, key) && !Reflect.deleteProperty(obj, key)) throw Error(String(key));
+    }
+    Object.defineProperties(obj, record.descriptors);
+    return true;
+  } catch (error) {
+    console.error('[Gode reload] Cannot restore instance ' + id + ': ' + error + ', restart required');
+    return false;
+  }
+}
+function migrate(ctor, obj, owner, keepState, exported, kept, id) {
+  const record = active.undo.get(id);
+  if (!record || record.obj !== obj) throw Error('Script receiver changed during reload');
+  const {descriptors} = record;
+  const old = describe(record.proto.constructor).fields;
+  const next = describe(ctor).fields;
+  const retained = new Map(), nested = [];
+  const exports = new Set(exported), allowed = new Set(kept);
+  for (const [name, shape] of old) {
+    if (!Object.hasOwn(descriptors, name)) continue;
+    if (keepState && next.has(name)) {
+      const nextShape = next.get(name);
+      const classBound = typeof shape === 'function' || typeof nextShape === 'function';
+      const compatible = exports.has(name)
+        ? allowed.has(name) && (!classBound || shape === nextShape)
+        : shape && shape === nextShape;
+      if (compatible) {
+        retained.set(name, descriptors[name].value);
+        continue;
+      }
+      const reason = classBound ? 'project class reloaded' : !shape || !nextShape ? 'unknown type' : 'incompatible declaration';
+      console.warn('[Gode reload] ' + ctor.name + '.' + name + ' reset: ' + reason);
+    }
+    if (!Reflect.deleteProperty(obj, name)) throw Error('Cannot replace ' + name);
+  }
+  for (const name of allowed) {
+    const parts = name.split('::');
+    if (parts.length === 1) {
+      if (!retained.has(name) && name in obj) retained.set(name, obj[name]);
+    } else if (!retained.has(parts[0])) {
+      const value = parts.slice(1).reduce((value, key) => value?.[key], descriptors[parts[0]]?.value);
+      nested.push([parts, value]);
+    }
+  }
+  values.set(obj, retained);
+  try {
+    reconstruct(ctor, obj, owner);
+    for (const [key, value] of retained) {
+      if (!Object.is(obj[key], value) && !Reflect.set(obj, key, value)) throw Error('Cannot restore ' + key);
+    }
+    for (const [parts, value] of nested) {
+      const key = parts.pop();
+      const parent = parts.reduce((value, part) => value?.[part], obj);
+      if (parent != null) parent[key] = value;
+    }
+  } finally {
+    values.delete(obj);
+  }
+}
+const values = new WeakMap();
+global.__gode_reload = {
+  reconstruct, migrate, snapshot, restore, check, graph, source, plan, begin, finish, reset,
+  has: (obj, key) => values.get(obj)?.has(key),
+  get: (obj, key) => values.get(obj)?.get(key)
+};
+})();
+)GODE"
+           "(function() {"
 		   "const vm = require('vm');"
 		   "const fs = require('fs');"
 		   "const path = require('path');"
@@ -749,7 +993,7 @@ std::string esm_bootstrap_script() {
 		   "global.__gode_esm_pending_source = new Map();" // filepath -> source for pending Promise
 		   "global.__gode_esm_load_tokens = new Map();" // filepath -> token for the newest load
 		   "global.__gode_esm_mod_cache = new Map();" // filepath/specifier -> vm.Module (for linker)
-		   "global.__gode_esm_source_cache = new Map();" // filepath -> last successfully evaluated source
+		   "global.__gode_esm_source_cache = new Map();" // filepath -> source of the cached module
 		   "global.__gode_esm_generation = 0;"
 		   ""
 		   // __gode_resolve_to_module resolves a specifier to a vm.Module.
@@ -840,6 +1084,7 @@ std::string esm_bootstrap_script() {
 		   "  return _gode_is_virtual_path(p) || normalized.includes('/.gode/build/typescript/');"
 		   "};"
 		   "global.__gode_invalidate_esm_module = function(filepath) {"
+		   "  global.__gode_reload.reset();"
 		   "  global.__gode_esm_cache.clear();"
 		   "  global.__gode_esm_pending.clear();"
 		   "  global.__gode_esm_pending_source.clear();"
@@ -858,10 +1103,7 @@ std::string esm_bootstrap_script() {
 		   "  global.__gode_esm_pending_source.delete(filepath);"
 		   "  global.__gode_esm_load_tokens.delete(filepath);"
 		   "  global.__gode_esm_source_cache.delete(filepath);"
-		   "  const moduleCacheSuffix = ':' + filepath;"
-		   "  for (const key of Array.from(global.__gode_esm_mod_cache.keys())) {"
-		   "    if (String(key).endsWith(moduleCacheSuffix)) global.__gode_esm_mod_cache.delete(key);"
-		   "  }"
+		   "  global.__gode_esm_mod_cache.delete(_gode_module_cache_key(filepath));"
 		   "  if (_gode_should_invalidate_require_cache(filepath)) delete require.cache[filepath];"
 		   "};"
 		   ""
@@ -1015,6 +1257,41 @@ std::string esm_bootstrap_script() {
 		   "  return null;"
 		   "}"
 		   ""
+		   // A linked module retains the actual imported modules, even after their
+		   // cache entries are replaced. Track those identities, not just filenames.
+		   "const _gode_static_imports = global.__gode_reload.graph;"
+		   "function _gode_link_import(specifier, parent) {"
+		   "  const child = global.__gode_resolve_to_module(specifier, parent.identifier);"
+		   "  if (child instanceof vm.SourceTextModule) {"
+		   "    if (!_gode_static_imports.has(parent)) _gode_static_imports.set(parent, new Set());"
+		   "    _gode_static_imports.get(parent).add(child);"
+		   "  }"
+		   "  return child;"
+		   "}"
+		   // Validate lazily, also for a cached intermediate imported by a new root.
+		   // A Set worklist visits shared dependencies and circular imports only once.
+		   "function _gode_can_reuse_module(root, filename, source) {"
+		   "  if (global.__gode_esm_source_cache.get(filename) !== source || root.status === 'errored') return false;"
+		   "  const visited = new Set([root]);"
+		   "  for (const parent of visited) {"
+		   "    const imports = _gode_static_imports.get(parent);"
+		   "    if (!imports) continue;"
+		   "    for (const child of imports) {"
+		   "      if (visited.has(child)) continue;"
+		   "      const file = _gode_canonical_module_path(child.identifier);"
+		   "      if (global.__gode_esm_mod_cache.get(_gode_module_cache_key(file)) !== child || child.status === 'errored') return false;"
+		   "      try {"
+		   "        if (global.__gode_esm_source_cache.get(file) !== global.__gode_reload.source(file, () => fs.readFileSync(file, 'utf8'))) return false;"
+		   "      } catch (_) { return false; }"
+		   "      visited.add(child);"
+		   "    }"
+		   "  }"
+		   "  return true;"
+		   "}"
+		   "function _gode_discard_failed_module(mod) {"
+		   "  const filename = _gode_canonical_module_path(mod.identifier);"
+		   "  if (global.__gode_esm_mod_cache.get(_gode_module_cache_key(filename)) === mod) global.__gode_forget_esm_module(filename);"
+		   "}"
 		   "global.__gode_resolve_to_module = function(specifier, referrerPath) {"
 		   "  referrerPath = _gode_canonical_module_path(referrerPath);"
 		   "  let resolvedPath;"
@@ -1068,18 +1345,16 @@ std::string esm_bootstrap_script() {
 		   "  let source;"
 		   "  resolvedPath = _gode_canonical_module_path(_gode_existing_or_source(resolvedPath));"
 		   "  try {"
-		   "    source = fs.readFileSync(resolvedPath, 'utf8');"
+		   "    source = global.__gode_reload.source(resolvedPath, () => fs.readFileSync(resolvedPath, 'utf8'));"
 		   "  } catch(e) {"
 		   "    console.error('[gode] readFileSync failed: ' + resolvedPath + ' => ' + e.message);"
 		   "    throw e;"
 		   "  }"
-		   "  let cacheKey = _gode_module_cache_key(resolvedPath);"
-		   "  if (global.__gode_esm_mod_cache.has(cacheKey)) {"
-		   "    if (global.__gode_esm_source_cache.get(resolvedPath) === source) {"
-		   "      return global.__gode_esm_mod_cache.get(cacheKey);"
-		   "    }"
+		   "  const cacheKey = _gode_module_cache_key(resolvedPath);"
+		   "  const cached = global.__gode_esm_mod_cache.get(cacheKey);"
+		   "  if (cached) {"
+		   "    if (_gode_can_reuse_module(cached, resolvedPath, source)) return cached;"
 		   "    global.__gode_forget_esm_module(resolvedPath);"
-		   "    cacheKey = _gode_module_cache_key(resolvedPath);"
 		   "  }"
 		   "  const isESM = _gode_is_esm_module_source(resolvedPath, source);"
 		   "  if (isESM) {"
@@ -1123,9 +1398,7 @@ std::string esm_bootstrap_script() {
 		   "  const mod = global.__gode_resolve_to_module(specifier, referrerPath);"
 		   "  try {"
 		   "    if (mod.status === 'unlinked') {"
-		   "      await mod.link((nestedSpecifier, referencingModule) => {"
-		   "        return global.__gode_resolve_to_module(nestedSpecifier, referencingModule.identifier);"
-		   "      });"
+		   "      await mod.link(_gode_link_import);"
 		   "    }"
 		   "    if (mod.status === 'linked') {"
 		   "      await mod.evaluate();"
@@ -1135,7 +1408,7 @@ std::string esm_bootstrap_script() {
 		   "    }"
 		   "    return mod;"
 		   "  } catch(e) {"
-		   "    global.__gode_esm_mod_cache.clear();"
+		   "    _gode_discard_failed_module(mod);"
 		   "    throw e;"
 		   "  }"
 		   "};"
@@ -1145,60 +1418,44 @@ std::string esm_bootstrap_script() {
 		   "    throw new Error('vm.SourceTextModule is not available');"
 		   "  }"
 		   "  filepath = _gode_canonical_module_path(filepath);"
-		   "  if (global.__gode_esm_source_cache.has(filepath) && global.__gode_esm_source_cache.get(filepath) !== source) {"
+		   "  source = global.__gode_reload.source(filepath, () => source);"
+		   "  if (global.__gode_esm_pending.has(filepath)) {"
+		   "    if (global.__gode_esm_pending_source.get(filepath) === source) return global.__gode_esm_pending.get(filepath);"
 		   "    global.__gode_forget_esm_module(filepath);"
 		   "  }"
-		   "  if (global.__gode_esm_cache.has(filepath)) { return global.__gode_esm_cache.get(filepath); }"
 		   "  const linkedModule = global.__gode_esm_mod_cache.get(_gode_module_cache_key(filepath));"
-		   "  if (linkedModule && global.__gode_esm_source_cache.get(filepath) === source && (linkedModule.status === 'linked' || linkedModule.status === 'evaluated')) {"
-		   "    try {"
-		   "      if (linkedModule.status === 'linked') await linkedModule.evaluate();"
-		   "      if (linkedModule.status === 'evaluated') {"
-		   "        const ns = linkedModule.namespace;"
-		   "        global.__gode_esm_cache.set(filepath, ns);"
-		   "        return ns;"
-		   "      }"
-		   "    } catch (_) {"
-		   "      global.__gode_forget_esm_module(filepath);"
-		   "    }"
-		   "  }"
-		   "  if (global.__gode_esm_pending.has(filepath)) {"
-		   "    if (global.__gode_esm_pending_source.get(filepath) === source) { return global.__gode_esm_pending.get(filepath); }"
+		   "  const canReuseLinkedModule = linkedModule && (linkedModule.status === 'linked' || linkedModule.status === 'evaluated') && _gode_can_reuse_module(linkedModule, filepath, source);"
+		   "  if (canReuseLinkedModule && global.__gode_esm_cache.has(filepath)) return global.__gode_esm_cache.get(filepath);"
+		   "  if (linkedModule && !canReuseLinkedModule) {"
 		   "    global.__gode_forget_esm_module(filepath);"
 		   "  }"
 		   "  const loadToken = {};"
 		   "  global.__gode_esm_load_tokens.set(filepath, loadToken);"
 		   "  const loadPromise = (async () => {"
-		   "    const module = new vm.SourceTextModule(source, {"
+		   "    const module = canReuseLinkedModule ? linkedModule : new vm.SourceTextModule(source, {"
 		   "      identifier: _gode_module_identifier(filepath),"
 		   "      initializeImportMeta(meta) { meta.url = _gode_virtual_to_file_url(filepath); },"
 		   "      importModuleDynamically: async (specifier, referrer) => {"
 		   "        return await global.__gode_import_module(specifier, referrer.identifier);"
 		   "      }"
 		   "    });"
-		   "    global.__gode_esm_mod_cache.set(_gode_module_cache_key(filepath), module);"
-		   "    try {"
-		   "      await module.link((specifier, referencingModule) => {"
-		   "        return global.__gode_resolve_to_module(specifier, referencingModule.identifier);"
-		   "      });"
-		   "    } catch(e) {"
-		   "      console.error('[gode] link error in ' + filepath + ': ' + e.message);"
-		   "      if (e.stack) console.error(e.stack);"
-		   "      global.__gode_esm_mod_cache.clear();"
-		   "      throw e;"
+		   "    if (!canReuseLinkedModule) {"
+		   "      global.__gode_esm_mod_cache.set(_gode_module_cache_key(filepath), module);"
+		   // Back edges must resolve to this exact module while link() is pending.
+		   "      global.__gode_esm_source_cache.set(filepath, source);"
 		   "    }"
 		   "    try {"
+		   "      if (!canReuseLinkedModule) await module.link(_gode_link_import);"
 		   "      await module.evaluate();"
 		   "    } catch(e) {"
-		   "      console.error('[gode] evaluate error in ' + filepath + ': ' + e.message);"
+		   "      console.error('[gode] link or evaluate error in ' + filepath + ': ' + e.message);"
 		   "      if (e.stack) console.error(e.stack);"
-		   "      global.__gode_esm_mod_cache.clear();"
+		   "      _gode_discard_failed_module(module);"
 		   "      throw e;"
 		   "    }"
 		   "    const ns = module.namespace;"
 		   "    if (global.__gode_esm_load_tokens.get(filepath) === loadToken) {"
 		   "      global.__gode_esm_cache.set(filepath, ns);"
-		   "      global.__gode_esm_source_cache.set(filepath, source);"
 		   "    }"
 		   "    return ns;"
 		   "  })().finally(() => {"
@@ -1214,12 +1471,7 @@ std::string esm_bootstrap_script() {
 		   ""
 		   "global.__gode_compile_esm = async function(code, filename) {"
 		   "  try {"
-		   "    filename = _gode_canonical_module_path(filename);"
-		   "    const linkedModule = global.__gode_esm_mod_cache.get(_gode_module_cache_key(filename));"
-		   "    const canReuseLinkedModule = !global.__gode_esm_cache.has(filename) && global.__gode_esm_source_cache.get(filename) === code && linkedModule && (linkedModule.status === 'linked' || linkedModule.status === 'evaluated');"
-		   "    if (!canReuseLinkedModule) global.__gode_forget_esm_module(filename);"
-		   "    const ns = await global.__gode_load_esm(filename, code);"
-		   "    return ns;"
+		   "    return await global.__gode_load_esm(filename, code);"
 		   "  } catch (e) {"
 		   "    console.error('[gode] compile_esm FAILED: ' + filename + ' => ' + (e && e.message));"
 		   "    if (e && e.stack) console.error(e.stack);"

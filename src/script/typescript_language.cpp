@@ -1,3 +1,4 @@
+#include <godot_cpp/variant/utility_functions.hpp>
 #include "script/typescript_language.h"
 #include "script/typescript_loader.h"
 #include "script/typescript_script.h"
@@ -589,23 +590,6 @@ StringName global_class_name_annotation(TSNode root_node, uint32_t child_count, 
 	return class_name_from_class_node(class_node, source);
 }
 
-void reload_typescript_script_from_file(const Ref<Script> &p_script, bool p_keep_state) {
-	Ref<TypeScriptScript> script = Ref(p_script);
-	if (script.is_null()) {
-		return;
-	}
-
-	String source_code;
-	const String path = normalize_resource_script_path(script->get_path());
-	if (!path.is_empty()) {
-		source_code = FileAccess::get_file_as_string(path);
-	}
-	if (path.is_empty() || FileAccess::get_open_error() != OK) {
-		source_code = script->_get_source_code();
-	}
-	script->reload_source_code(source_code, p_keep_state, true);
-}
-
 } // namespace
 
 TypeScriptLanguage::~TypeScriptLanguage() {
@@ -985,14 +969,15 @@ void TypeScriptLanguage::_reload_all_scripts() {
 }
 
 void TypeScriptLanguage::_reload_scripts(const Array &p_scripts, bool p_soft_reload) {
-	for (int64_t i = 0; i < p_scripts.size(); i++) {
-		Ref<Script> script = p_scripts[i];
-		reload_typescript_script_from_file(script, p_soft_reload);
+	if (TypeScriptScript::reload_batch(p_scripts, p_soft_reload, true) != OK) {
+		UtilityFunctions::printerr("[Gode reload] One or more script groups were paused.");
 	}
 }
 
 void TypeScriptLanguage::_reload_tool_script(const Ref<Script> &p_script, bool p_soft_reload) {
-	reload_typescript_script_from_file(p_script, p_soft_reload);
+	if (TypeScriptScript::reload_batch(Array::make(p_script), p_soft_reload, true) != OK) {
+		UtilityFunctions::printerr("[Gode reload] One or more script groups were paused.");
+	}
 }
 
 TypedArray<Dictionary> TypeScriptLanguage::_get_public_functions() const {

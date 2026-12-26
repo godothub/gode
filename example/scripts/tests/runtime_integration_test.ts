@@ -295,11 +295,53 @@ class RuntimeIntegrationTest extends RuntimeSameFileExportBase {
 				const singletonConsumerModule = await compileEsm(singletonConsumerSource, singletonConsumerPath);
 				const canonicalVariantPath = singletonPath.replace(/\\/g, "/");
 				const directlyLoadedSingletonModule = await compileEsm(singletonSource, canonicalVariantPath);
-				const importedSingleton = singletonConsumerModule.SharedSingleton as unknown as { INSTANCE?: unknown };
-				const directlyLoadedSingleton = directlyLoadedSingletonModule.default as unknown as { INSTANCE?: unknown };
+				type SingletonClass = { new (): object; INSTANCE?: unknown };
+				const importedSingleton = singletonConsumerModule.SharedSingleton as unknown as SingletonClass;
+				const directlyLoadedSingleton = directlyLoadedSingletonModule.default as unknown as SingletonClass;
 				nodeAssert.equal(importedSingleton, directlyLoadedSingleton);
 				directlyLoadedSingleton.INSTANCE = "shared-instance";
 				nodeAssert.equal(importedSingleton.INSTANCE, "shared-instance");
+
+				// Loading the same script resource again must keep the class already
+				// captured by static imports, including its prototype and static state.
+				const repeated = await compileEsm(singletonSource, singletonPath);
+				nodeAssert.equal(repeated.default, importedSingleton);
+				const Singleton = repeated.default as unknown as SingletonClass;
+				nodeAssert.ok(new Singleton() instanceof importedSingleton);
+
+				const basePath = path.join(retryDir, "base.mjs");
+				const middlePath = path.join(retryDir, "middle.mjs");
+				const leafPath = path.join(retryDir, "leaf.mjs");
+				const baseSource = "export default class Base { static value = 1; }";
+				const leafSource = "import Middle from './middle.mjs'; export default class Leaf extends Middle {}";
+				fs.writeFileSync(basePath, baseSource, "utf8");
+				fs.writeFileSync(middlePath, "import Base from './base.mjs'; export default class Middle extends Base {}", "utf8");
+				const base = await compileEsm(baseSource, basePath);
+				const leaf = await compileEsm(leafSource, leafPath);
+				nodeAssert.equal(Object.getPrototypeOf(Object.getPrototypeOf(leaf.default)), base.default);
+				nodeAssert.equal((await compileEsm(leafSource, leafPath)).default, leaf.default);
+				fs.writeFileSync(basePath, baseSource.replace("= 1", "= 2"), "utf8");
+				const updated = await compileEsm(leafSource, leafPath);
+				nodeAssert.equal((updated.default as unknown as { value: number }).value, 2);
+				nodeAssert.notEqual(updated.default, leaf.default);
+				// Reloading the base first also invalidates consumers of its old identity.
+				const thirdSource = baseSource.replace("= 1", "= 3");
+				fs.writeFileSync(basePath, thirdSource, "utf8");
+				const third = await compileEsm(thirdSource, basePath);
+				const latest = await compileEsm(leafSource, leafPath);
+				nodeAssert.equal(Object.getPrototypeOf(Object.getPrototypeOf(latest.default)), third.default);
+				nodeAssert.equal((await compileEsm(singletonSource, singletonPath)).default, importedSingleton);
+
+				const cyclePath = path.join(retryDir, "cycle.mjs");
+				const cycleSource = "export { read } from './reader.mjs'; export class Root {}";
+				fs.writeFileSync(cyclePath, cycleSource, "utf8");
+				fs.writeFileSync(path.join(retryDir, "reader.mjs"), "import { Root } from './cycle.mjs'; export function read() { return Root; }", "utf8");
+				const [cycle, concurrent] = await Promise.all([
+					compileEsm(cycleSource, cyclePath), compileEsm(cycleSource, cyclePath),
+				]);
+				nodeAssert.equal(cycle, concurrent);
+				nodeAssert.equal((cycle.read as unknown as () => unknown)(), cycle.Root);
+				nodeAssert.equal(await compileEsm(cycleSource, cyclePath), cycle);
 
 				const metaPath = path.join(retryDir, "meta_url.mjs");
 				const metaModule = await compileEsm("export const url = import.meta.url;\n", metaPath);

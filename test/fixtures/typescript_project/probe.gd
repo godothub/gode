@@ -32,6 +32,236 @@ func has_error(result: Dictionary, code: int) -> bool:
 			return true
 	return false
 
+func verify_module_reuse() -> void:
+	var folder := "res://scripts/module_reuse/"
+	write_file(folder + "value.ts", "export const value = 101;")
+	write_file(folder + "root.ts", """import { Node } from 'godot';
+import { value } from './value';
+const state = globalThis as typeof globalThis & { __godeTestEvaluations?: number };
+state.__godeTestEvaluations = (state.__godeTestEvaluations ?? 0) + 1;
+export default class Root extends Node {
+    static count = 0;
+    instance = ++Root.count;
+    snapshot(): string { return [state.__godeTestEvaluations, this.instance, value].join('/'); }
+}""")
+	config(["scripts/module_reuse/*.ts"])
+	var script: Script = load(folder + "root.ts")
+	var node := Node.new()
+	node.set_script(script)
+	check(node.call("snapshot") == "1/1/101", "Unexpected initial module state")
+	check(script.reload(true) == OK and node.call("snapshot") == "1/1/101", "Soft reload recreated the module")
+	check(script.reload(false) == OK and node.call("snapshot") == "1/2/101", "Hard reload recreated the module")
+	write_file(folder + "value.ts", "export const value = 202;")
+	check(compile_project(true).get("ok", false), "Could not rebuild the changed dependency")
+	check(script.reload(true) == OK and node.call("snapshot") == "2/2/202", "Explicit reload did not refresh a changed dependency")
+	node.free()
+
+func verify_live_identity() -> void:
+	var path := "res://scripts/identity/house.ts"
+	var source := """import { Node, type Signal, Transform3D } from "godot";
+const saved = globalThis as any;
+class Data {
+    value = 42;
+    label(): string { return "old"; }
+}
+export default class House extends Node {
+    ping!: Signal<() => void>;
+    @Export() height: number = 4;
+    @Export() placement: Transform3D = new Transform3D();
+    columns = new Map<string, number>();
+    data = new Data();
+    list = [new Data()];
+    count = 0;
+    flag = false;
+    text = "";
+    empty: number | null = null;
+    changed: number = 3;
+    callback = () => { this.count += this.version(); };
+    constructor() { super(); this.height = 20; saved.receiver = this; }
+    version(): number { return 1; }
+    capture(): void {
+        this.height = 50;
+        this.columns.set("x", 7);
+        saved.house = this;
+        saved.data = this.data;
+        saved.lookup = new Map([[this, this.columns]]);
+        saved.keys = new Set([this]);
+        saved.callback = this.callback;
+        saved.signal = this.ping;
+        this.ping.connect(this.callback);
+    }
+    same_data(): boolean { return this.data === saved.data; }
+    updated_data(): boolean {
+        return this.data instanceof Data && this.list[0] instanceof Data &&
+            this.data.label() === "new" && typeof this.list[0].value === "string";
+    }
+    verify(): boolean {
+        this.ping.emit();
+        this.ping.disconnect(this.callback);
+        this.ping.emit();
+        return saved.receiver === this && saved.house === this && saved.house instanceof House &&
+            this.constructor === House && saved.keys.has(this) && saved.lookup.get(this) === this.columns &&
+            this.columns.get("x") === 7 && this.height === 50 && this.count === 2 &&
+            !this.flag && !this.text && this.empty === null && String(this.changed) === "reset" &&
+            saved.callback === this.callback && saved.signal === this.ping;
+    }
+    hard(): boolean { return saved.house === this && this.height === 20 && this.columns.size === 0 &&
+        saved.callback !== this.callback && saved.lookup.get(this) !== this.columns; }
+}"""
+	config(["scripts/identity/*.ts"])
+	write_file(path, source)
+	var script: Script = load(path)
+	var node := Node.new()
+	node.set_script(script)
+	node.call("capture")
+	var properties := script.get_script_property_list().filter(func(row): return row.name == "placement")
+	check(properties.size() == 1 and properties[0].type == TYPE_TRANSFORM3D, "Transform3D export type was lost")
+	var placement := Transform3D(Basis.IDENTITY, Vector3(1, 2, 3))
+	node.set("placement", placement)
+	check(script.reload(true) == OK and node.call("same_data"), "Unchanged module reset a class instance")
+	source = source.replace("value = 42;", 'value = "edited";').replace('return "old";', 'return "new";')
+	source = source.replace("return 1;", "return 2;").replace("+= this.version()", "+= 100")
+	source = source.replace("changed: number = 3", "changed: string = 'reset'").replace("flag = false", "flag = true").replace('text = ""', 'text = "new"').replace("null = null", "null = 9")
+	write_file(path, source)
+	check(script.reload(true) == OK and node.call("verify"), "Identity, retained values or signal dispatch changed")
+	check(node.call("updated_data"), "A field or array kept the obsolete class prototype")
+	check(node.get("placement") == placement, "Reload replaced a compatible Transform3D export")
+	check(script.reload(false) == OK and node.call("hard"), "Hard reload must reset fields on the same wrapper")
+	node.free()
+
+func verify_reload_failure() -> void:
+	var folder := "res://scripts/recovery/"
+	var path := folder + "root.ts"
+	var source := """import { Node } from 'godot';
+import { fail } from './dep';
+const saved = globalThis as any;
+saved.attempts ??= 0;
+export default class Recovery extends Node {
+    @Export() height = 10;
+    constructor() {
+        super();
+        if (fail && ++saved.attempts % 2 === 0) throw Error("injected constructor failure");
+    }
+    attempts(): number { return saved.attempts; }
+    version(): number { return 1; }
+}"""
+	config(["scripts/recovery/*.ts"])
+	write_file(folder + "dep.ts", "export const fail = false;")
+	write_file(path, source)
+	var script: Script = load(path)
+	var a := Node.new()
+	var b := Node.new()
+	for node in [a, b]:
+		node.set_script(script)
+		node.set("height", 71)
+	var next := source.replace("return 1;", "return 2;").replace("height = 10", "height = 20; @Export() added = 30")
+	write_file(path, next)
+	write_file(folder + "dep.ts", "export const fail = true;")
+	check(script.reload(false) != OK, "Throwing constructor reported success")
+	for node in [a, b]:
+		check(node.call("version") == 1 and node.get("height") == 71 and node.get("added") == null, "Incomplete rollback")
+	check(script.reload(false) != OK and a.call("attempts") == 2, "Repeated the failed candidate")
+	write_file(folder + "dep.ts", "export const fail = false;")
+	check(script.reload(true) == OK and a.call("version") == 2 and b.get("added") == 30, "Dependency repair did not recover")
+	write_file(path, next.replace("    constructor()", "    #secret = 0; constructor()").replace("return 2;", "return 3;"))
+	check(script.reload(true) != OK and a.call("version") == 2, "Native private fields bypassed preflight")
+	var late := Node.new()
+	late.set_script(script)
+	check(late.call("version") == 2, "Lazy load adopted rejected version")
+	write_file(path, next.replace("return 2;", "return 4;"))
+	check(script.reload(true) == OK and late.call("version") == 4, "Fixed script did not reload")
+	late.free()
+	a.free()
+	b.free()
+
+func verify_linked_preflight() -> void:
+	var folder := "res://scripts/preflight/"
+	config(["scripts/preflight/*.ts"])
+	var base := """import { Node } from 'godot';
+export default class Parent extends Node {
+    version(): number { return 1; }
+}"""
+	var child := """import Parent from './parent';
+export default class Child extends Parent {}"""
+	var consumer := """import { Node } from 'godot';
+import { Parent } from './barrel';
+export default class Consumer extends Node {
+    version(): number { return Parent.prototype.version(); }
+}"""
+	write_file(folder + "parent.ts", base)
+	write_file(folder + "child.ts", child)
+	write_file(folder + "barrel.ts", "export {default as Parent} from './parent';")
+	write_file(folder + "consumer.ts", consumer)
+	var parent_script: Script = load(folder + "parent.ts")
+	var derived := Node.new()
+	var other := Node.new()
+	derived.set_script(load(folder + "child.ts"))
+	other.set_script(load(folder + "consumer.ts"))
+	write_file(folder + "parent.ts", base.replace("return 1", "return 2"))
+	write_file(folder + "child.ts", child.replace("{}", "{ #blocked = 1; }"))
+	check(parent_script.reload(true) != OK, "Private child did not pause its linked group")
+	check(derived.call("version") == 1 and other.call("version") == 1, "Partial linked update after failed preflight")
+	write_file(folder + "child.ts", child)
+	check(parent_script.reload(true) == OK and derived.call("version") == 2 and other.call("version") == 2, "Linked recovery missed a re-export consumer")
+	derived.free()
+	other.free()
+
+func verify_inherited_reload(tool: bool) -> void:
+	var folder := "res://scripts/reload_%s/" % str(tool)
+	var annotation := "@Tool\n" if tool else ""
+	var common := "import { Node } from 'godot';\n" + annotation + "export default class ReloadBase extends Node {\n    @Export() kept: number = 1;\n"
+	var flat := common + "    @Export() left_hand: string = 'old';\n    @Export() changed: number = 2;\n}"
+	var grouped := """interface Options { hand: string; nested: Details }
+interface Details { enabled: boolean }
+""" + common + """    @Export() left: Options = {hand: 'new', nested: {enabled: true}};
+    @Export() changed: string = 'default';
+}"""
+	write_file(folder + "base.ts", flat)
+	write_file(folder + "middle.ts", "import Base from './base';\n" + annotation + "export default class Middle extends Base {}")
+	write_file(folder + "leaf.ts", "import Middle from './middle';\n" + annotation + "export default class Leaf extends Middle { @Export() own: number = 7; @Export() Options: string = 'member'; }")
+	config([folder.trim_prefix("res://") + "*.ts"])
+	var leaf: Script = load(folder + "leaf.ts")
+	var base: Script = load(folder + "base.ts")
+	var node := Node.new()
+	node.set_script(leaf)
+	node.set("Options", "retained")
+	node.set("kept", 13)
+	node.set("changed", 42)
+	node.set("left_hand", "edited")
+	var notifications := [0]
+	node.property_list_changed.connect(func(): notifications[0] += 1)
+	write_file(folder + "base.ts", grouped)
+	base.source_code = grouped
+	var names: Array = []
+	var groups: Array = []
+	var instance_rows := node.get_property_list()
+	for row in leaf.get_script_property_list():
+		names.append(str(row.name))
+		var found := false
+		for actual in instance_rows:
+			if actual.name == row.name and actual.usage == row.usage and actual.hint_string == row.hint_string:
+				found = true
+				break
+		check(found, "Instance is missing script row " + str(row.name))
+		if row.usage & (PROPERTY_USAGE_GROUP | PROPERTY_USAGE_SUBGROUP):
+			groups.append(str(row.name))
+		if row.name == &"Options" and row.usage & PROPERTY_USAGE_GROUP:
+			check(row.usage == PROPERTY_USAGE_GROUP and row.hint_string == "left::", "Missing inherited group prefix")
+		if row.name == &"Details":
+			check(row.usage == PROPERTY_USAGE_SUBGROUP and row.hint_string == "left::nested::", "Missing inherited subgroup prefix")
+	check(groups == ["Options", "Details"], "Group markers are missing or duplicated")
+	check(names == ["own", "Options", "kept", "Options", "left::hand", "Details", "left::nested::enabled", "changed"], "Wrong inherited order: " + str(names))
+	check(notifications[0] == 1, "Expected one property list notification on group insertion")
+	check(is_same(node.get("Options"), "retained"), "Group shadowed an exported member")
+	check(node.get("kept") == 13, "Compatible property lost its value")
+	check(is_same(node.get("changed"), "default"), "Incompatible property did not use the new default")
+	check(is_same(node.get("left::hand"), "new"), "Renamed property did not use the new default")
+	write_file(folder + "base.ts", flat)
+	base.source_code = flat
+	check(notifications[0] == 2, "Missing notification on group removal")
+	check(is_same(node.get("left_hand"), "old") and typeof(node.get("changed")) in [TYPE_INT, TYPE_FLOAT] and node.get("changed") == 2, "Removed group left stale values")
+	node.free()
+
 func run_tests() -> void:
 	write_file("res://.gdignore", "")
 	write_file("res://scripts/main.ts", "export const value = 1;")
@@ -143,6 +373,12 @@ func run_tests() -> void:
 	result = compile_project()
 	check(result.get("ok", false) and not result.get("cached", false), "Changed package declarations did not invalidate the cache")
 
+	verify_module_reuse()
+	verify_live_identity()
+	verify_reload_failure()
+	verify_linked_preflight()
+	verify_inherited_reload(true)
+	verify_inherited_reload(false)
 	if not failed:
 		print("[GodeProjectCompilerTest] passed")
 	quit(1 if failed else 0)

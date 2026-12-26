@@ -1,5 +1,9 @@
 ## 2.5.0
 
+- TypeScript hot reload now preserves existing object references and compatible field values.
+- Changes to exported properties in base classes now appear in derived scripts.
+- Failed reloads try to restore related scripts and can be retried after editing the code.
+- Added support for recognizing exported `Transform3D` properties.
 - Improved chained TypeScript calculations for vectors, geometry, rotations, transforms, projections, and colors.
 - Editing one component of a position, transform, or color now preserves the latest values of the other components.
 - Added `muli()` and `divi()` for integer vectors with `number` and `bigint` inputs.

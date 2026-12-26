@@ -1148,6 +1148,9 @@ static Variant::Type parse_builtin_type_string(const std::string &type_str) {
 	if (type_name == "Vector4i") {
 		return Variant::VECTOR4I;
 	}
+	if (type_name == "Transform3D") {
+		return Variant::TRANSFORM3D;
+	}
 	if (type_name == "Color") {
 		return Variant::COLOR;
 	}
@@ -1661,7 +1664,8 @@ static void collect_parent_properties(
 		HashMap<StringName, StringName> &interface_array_schemas,
 		HashMap<StringName, Variant> &property_defaults,
 		const HashMap<StringName, Vector<PropertyInfo>> &interfaces,
-		HashSet<StringName> &visited_classes) {
+		HashSet<StringName> &visited_classes,
+		Ref<TypeScriptScript> &r_imported_base) {
 	TSNode base_node = extends_class_node_from_class(class_node);
 	if (ts_node_is_null(base_node)) {
 		return;
@@ -1736,7 +1740,7 @@ static void collect_parent_properties(
 		parse_class_members(parent_node, source, file_path, root_node, child_count, parent_properties, parent_property_list, parent_schemas, parent_defaults, parent_methods, parent_static_methods, parent_signals, parent_rpc_configs, parent_member_lines, interfaces, true);
 		parse_static_exports(parent_node, source, file_path, root_node, child_count, parent_properties, parent_property_list, parent_defaults);
 		parse_exported_field_defaults(parent_node, source, parent_properties, parent_defaults);
-		collect_parent_properties(parent_node, source, root_node, child_count, file_path, parent_properties, parent_property_list, parent_schemas, parent_defaults, interfaces, visited_classes);
+		collect_parent_properties(parent_node, source, root_node, child_count, file_path, parent_properties, parent_property_list, parent_schemas, parent_defaults, interfaces, visited_classes, r_imported_base);
 		inherit_properties(parent_properties, parent_property_list, parent_schemas, parent_defaults);
 		return;
 	}
@@ -1747,6 +1751,7 @@ static void collect_parent_properties(
 	}
 	Ref<TypeScriptScript> parent_ts = ResourceLoader::get_singleton()->load(ts_path);
 	if (parent_ts.is_valid() && parent_ts->_is_valid()) {
+		r_imported_base = parent_ts;
 		inherit_properties(parent_ts->get_exported_properties(), parent_ts->get_property_list_ordered(), parent_ts->get_interface_array_schemas(), parent_ts->get_property_defaults());
 	}
 }
@@ -2864,7 +2869,7 @@ static void upsert_ordered_property(const PropertyInfo &property, HashMap<String
 		return;
 	}
 	for (int64_t i = 0; i < property_list.size(); i++) {
-		if (property_list[i].name == property.name) {
+		if (property_list[i].name == property.name && !(property_list[i].usage & (PROPERTY_USAGE_GROUP | PROPERTY_USAGE_SUBGROUP))) {
 			property_list.set(i, property);
 			return;
 		}
@@ -3038,6 +3043,17 @@ static void parse_static_exports(TSNode class_node, const std::string &source, c
 	}
 }
 
+static String runtime_module_path(const String &p_path) {
+	ProjectSettings *settings = ProjectSettings::get_singleton();
+	if (settings && (p_path.begins_with("res://") || p_path.begins_with("user://"))) {
+		const String absolute = settings->globalize_path(p_path);
+		if (!absolute.is_empty()) {
+			return absolute;
+		}
+	}
+	return p_path;
+}
+
 bool TypeScriptScript::compile() const {
 	if (!is_dirty) {
 		return is_valid;
@@ -3077,9 +3093,8 @@ bool TypeScriptScript::compile() const {
 		return false;
 	};
 
-	String js_path;
 	bool retryable_compile_failure = true;
-	if (!ensure_typescript_script_compiled(path, &js_path, &retryable_compile_failure)) {
+	if (!ensure_typescript_script_compiled(path, nullptr, &retryable_compile_failure)) {
 		if (retryable_compile_failure) {
 			is_valid = false;
 			return false;
@@ -3131,7 +3146,12 @@ bool TypeScriptScript::compile() const {
 	parse_exported_field_defaults(class_node, source, properties, property_defaults);
 	HashSet<StringName> visited_classes;
 	visited_classes.insert(class_name);
-	collect_parent_properties(class_node, source, root_node, child_count, get_path(), properties, property_list, interface_array_schemas, property_defaults, interfaces, visited_classes);
+	// Recursive lookups must not re-enter compilation or create a strong reference cycle.
+	is_dirty = false;
+	// The ESM loader checks the linked base chain when the class is requested.
+	Ref<TypeScriptScript> next_base;
+	collect_parent_properties(class_node, source, root_node, child_count, get_path(), properties, property_list, interface_array_schemas, property_defaults, interfaces, visited_classes, next_base);
+	imported_base = next_base;
 
 	ts_tree_delete(tree);
 	ts_parser_delete(parser);
@@ -3170,14 +3190,7 @@ bool TypeScriptScript::ensure_default_class_loaded() const {
 		UtilityFunctions::printerr("[Gode TypeScript] Failed to read compiled script: ", js_path);
 		return false;
 	}
-	String runtime_js_path = js_path;
-	ProjectSettings *project_settings = ProjectSettings::get_singleton();
-	if (project_settings && (js_path.begins_with("res://") || js_path.begins_with("user://"))) {
-		String globalized = project_settings->globalize_path(js_path);
-		if (!globalized.is_empty()) {
-			runtime_js_path = globalized;
-		}
-	}
+	String runtime_js_path = runtime_module_path(js_path);
 
 	if (!NodeRuntime::is_running()) {
 		NodeRuntime::init_once();

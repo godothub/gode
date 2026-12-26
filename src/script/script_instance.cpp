@@ -112,7 +112,7 @@ void ScriptInstance::register_script_signals() {
 	}
 }
 
-bool ScriptInstance::bind_script_signals_to_instance(const Napi::Object &p_instance, const std::string &p_context) {
+bool ScriptInstance::bind_script_signals_to_instance(const Napi::Object &p_instance, const std::string &p_context, bool p_preserve) {
 	if (!script.is_valid() || owner == nullptr) {
 		return false;
 	}
@@ -120,6 +120,7 @@ bool ScriptInstance::bind_script_signals_to_instance(const Napi::Object &p_insta
 	Napi::Env env = p_instance.Env();
 	for (const KeyValue<StringName, MethodInfo> &E : script->signals) {
 		const std::string signal_name = String(E.key).utf8().get_data();
+		if (p_preserve && p_instance.HasOwnProperty(signal_name)) continue;
 		Napi::Value signal_value = godot_to_napi(env, Variant(Signal(owner, E.key)));
 		if (log_and_clear_pending_js_exception(env, p_context + " signal conversion " + signal_name)) {
 			return false;
@@ -275,137 +276,56 @@ bool ScriptInstance::is_runtime_instance_valid() const {
 	return placeholder || !js_instance.IsEmpty();
 }
 
-void ScriptInstance::reload(bool p_keep_state) {
+bool ScriptInstance::reload(const HashSet<StringName> &p_keep, bool p_keep_state) {
 	if (placeholder) {
-		return;
-	}
-
-	script->compile();
-
-	// Register new signals during reload and skip existing ones to avoid duplicate registration errors.
-	register_script_signals();
-
-	if (!NodeRuntime::is_running()) {
-		NodeRuntime::init_once();
-	}
-	if (!NodeRuntime::is_running()) {
-		return;
-	}
-
-	HashMap<StringName, Variant> old_state;
-	{
-		v8::Locker locker(NodeRuntime::isolate);
-		v8::Isolate::Scope isolate_scope(NodeRuntime::isolate);
-		v8::HandleScope handle_scope(NodeRuntime::isolate);
-		v8::Local<v8::Context> context = NodeRuntime::node_context.Get(NodeRuntime::isolate);
-		v8::Context::Scope context_scope(context);
-
-		if (p_keep_state && !js_instance.IsEmpty()) {
-			for (const KeyValue<StringName, PropertyInfo> &E : script->get_exported_properties()) {
-				Variant value;
-				if (get(E.key, value)) {
-					old_state[E.key] = value;
-				}
-			}
+		HashMap<StringName, Variant> retained;
+		for (const StringName &name : p_keep) {
+			if (const Variant *value = placeholder_properties.getptr(name)) retained[name] = *value;
 		}
-		property_storage.clear();
-		js_instance.Reset();
+		placeholder_properties = retained;
+		return true;
 	}
-
-	// This can compile TypeScript; keep it outside the instance V8 scope to avoid lock inversion.
-	if (!script->ensure_default_class_loaded()) {
-		return;
-	}
-	if (!NodeRuntime::is_running()) {
-		return;
-	}
-
+	// The group has already compiled and checked all candidate constructors.
+	if (js_instance.IsEmpty() || !NodeRuntime::is_running()) return false;
 	v8::Locker locker(NodeRuntime::isolate);
 	v8::Isolate::Scope isolate_scope(NodeRuntime::isolate);
 	v8::HandleScope handle_scope(NodeRuntime::isolate);
-	v8::Local<v8::Context> context = NodeRuntime::node_context.Get(NodeRuntime::isolate);
-	v8::Context::Scope context_scope(context);
-
+	v8::Context::Scope context_scope(NodeRuntime::node_context.Get(NodeRuntime::isolate));
 	Napi::Function default_class = script->get_cached_default_class();
-	if (default_class.IsEmpty() || default_class.IsUndefined() || default_class.IsNull()) {
-		return;
-	}
+	if (default_class.IsEmpty()) return false;
 
 	Napi::Env env = default_class.Env();
-	Napi::Value external_owner = Napi::External<Object>::New(env, owner);
-	Napi::Object instance;
+	const ObjectID id(owner->get_instance_id());
+	const Ref<TypeScriptScript> current = script;
 	try {
-		{
-			ScriptInstanceOwnerScope owner_scope(owner);
-			instance = default_class.New({ external_owner });
+		Napi::Object instance = js_instance.Value();
+		if (instance.IsEmpty()) return false;
+		auto names = Napi::Array::New(env);
+		auto kept = Napi::Array::New(env);
+		for (const auto &entry : script->properties) names.Set(names.Length(), String(entry.key).utf8().get_data());
+		for (const auto &name : p_keep) kept.Set(kept.Length(), String(name).utf8().get_data());
+		auto runtime = env.Global().Get("__gode_reload").As<Napi::Object>();
+		runtime.Get("migrate").As<Napi::Function>().Call({
+			default_class, instance, Napi::External<Object>::New(env, owner),
+			Napi::Boolean::New(env, p_keep_state), names, kept, Napi::BigInt::New(env, uint64_t(id))
+		});
+		if (log_and_clear_pending_js_exception(env, "JS script reload constructor")) return false;
+		// JS may have detached this script or freed its owner.
+		if (!current->instances.has(this) || !ObjectDB::get_instance(id)) return true;
+		register_script_signals();
+		if (!bind_script_signals_to_instance(instance, "JS script reload constructor", true)) return false;
+		HashMap<StringName, Variant> retained;
+		for (const StringName &name : p_keep) {
+			if (const Variant *value = property_storage.getptr(name)) retained[name] = *value;
 		}
-		if (log_and_clear_pending_js_exception(env, "JS script reload constructor")) {
-			return;
-		}
-		if (!bind_script_signals_to_instance(instance, "JS script reload constructor")) {
-			return;
-		}
+		property_storage = retained;
+		return true;
 	} catch (const Napi::Error &e) {
 		log_js_error("JS script reload constructor", js_error_to_string(e));
-		return;
 	} catch (const std::exception &e) {
 		UtilityFunctions::printerr("Native exception in JS script reload constructor: ", e.what());
-		return;
-	} catch (...) {
-		UtilityFunctions::printerr("Unknown exception in JS script reload constructor");
-		return;
 	}
-
-	if (p_keep_state) {
-		for (const KeyValue<StringName, Variant> &E : old_state) {
-			std::string key = String(E.key).utf8().get_data();
-			size_t sep = key.find("::");
-			if (sep != std::string::npos) {
-				// Walk down the object chain for arbitrarily deep A::B::C::... keys.
-				// Split into all segments first, then traverse to parent and set leaf.
-				std::vector<std::string> segments;
-				std::string remaining = key;
-				size_t pos;
-				while ((pos = remaining.find("::")) != std::string::npos) {
-					segments.push_back(remaining.substr(0, pos));
-					remaining = remaining.substr(pos + 2);
-				}
-				segments.push_back(remaining); // leaf key
-
-				Napi::Object cur = instance;
-				bool valid = true;
-				for (size_t i = 0; i + 1 < segments.size(); ++i) {
-					Napi::Value child = cur.Get(segments[i]);
-					if (!child.IsObject()) {
-						valid = false;
-						break;
-					}
-					cur = child.As<Napi::Object>();
-				}
-				if (valid) {
-					Napi::Value js_value = godot_to_napi(env, E.value);
-					if (log_and_clear_pending_js_exception(env, "JS script reload state conversion " + key)) {
-						continue;
-					}
-					cur.Set(segments.back(), js_value);
-					if (!log_and_clear_pending_js_exception(env, "JS script reload state restore " + key)) {
-						store_property_value_for_lifetime(E.key, E.value);
-					}
-				}
-			} else {
-				Napi::Value js_value = godot_to_napi(env, E.value);
-				if (log_and_clear_pending_js_exception(env, "JS script reload state conversion " + key)) {
-					continue;
-				}
-				instance.Set(key, js_value);
-				if (!log_and_clear_pending_js_exception(env, "JS script reload state restore " + key)) {
-					store_property_value_for_lifetime(E.key, E.value);
-				}
-			}
-		}
-	}
-
-	retain_js_instance(instance);
+	return false;
 }
 
 bool ScriptInstance::set(const StringName &p_name, const Variant &p_value) {

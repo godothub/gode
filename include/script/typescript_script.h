@@ -35,6 +35,8 @@ protected:
 	mutable godot::StringName class_name;
 	mutable godot::StringName base_class_name;
 	mutable godot::String base_script_path;
+	// The loader caches weak IDs. Keep intermediate bases alive while a child depends on them.
+	mutable godot::Ref<TypeScriptScript> imported_base;
 	mutable godot::HashMap<godot::StringName, godot::MethodInfo> methods;
 	mutable godot::HashMap<godot::StringName, godot::MethodInfo> static_methods;
 	mutable godot::HashMap<godot::StringName, godot::Dictionary> rpc_configs;
@@ -54,6 +56,8 @@ protected:
 
 protected:
 	static void _bind_methods();
+	struct ReloadState;
+	godot::Error reload_instances(ReloadState &p_previous, bool p_keep_state);
 	bool ensure_default_class_loaded() const;
 	Napi::Function get_cached_default_class() const;
 
@@ -61,6 +65,7 @@ public:
 	TypeScriptScript();
 	~TypeScriptScript();
 	static void release_all_runtime_state();
+	static godot::Error reload_batch(const godot::Array &p_scripts, bool p_keep_state, bool p_from_disk);
 	bool compile() const;
 	godot::Error reload_source_code(const godot::String &p_code, bool p_keep_state, bool p_force_dirty = false);
 	void release_runtime_state();
