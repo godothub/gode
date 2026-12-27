@@ -1,5 +1,12 @@
 ## 2.5.0
 
+- Fixed TS6231 when compiling TypeScript files in the project root.
+- Fixed imports that passed type checking with `paths` or `rootDirs` but failed at runtime.
+- Fixed missing JavaScript dependencies in the editor when a module has a matching `.d.ts` file.
+- Fixed incorrect base classes in the editor and missing inherited properties in the Inspector when using aliases or re-exports.
+- Removed support for the `.tsx` script extension, which served no practical purpose.
+- The compiler now reports paths outside the project and missing local module implementations.
+- New projects accept `.ts` import extensions and use `tsc` for type checking only.
 - TypeScript hot reload now preserves existing object references and compatible field values.
 - Changes to exported properties in base classes now appear in derived scripts.
 - Failed reloads try to restore related scripts and can be retried after editing the code.
@@ -12,7 +19,7 @@
 - Corrected dimensions and field of view for off-center frustums and orthographic projections.
 - Fixed `looking_at()` when the target direction is parallel to the up vector.
 - Fixed hue shifts when increasing the OKHSL saturation of gray colors.
-- Reduced memory use after full TypeScript project builds.
+- Sped up full TypeScript builds and reduced memory use after compilation.
 
 ## 2.4.9
 

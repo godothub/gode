@@ -42,7 +42,7 @@ res://.gode/build/typescript/
 
 Debug exports include source maps. Release exports include runtime JavaScript only.
 
-Do not point scene files at generated JavaScript. The source of truth remains the original `.ts` or `.tsx` resource.
+Keep scene references pointing to the original `.ts` script resource.
 
 Gode exports only the selected target platform's runtime native files. Desktop exports include the runtime GDExtension and the `gode_node` helper used for isolated native npm package probes; Windows also includes the `node.dll` Node-API forwarder. Editor-only files such as the local `.godot/gode/gode_editor.gdextension`, `gode_editor.gdextension.template`, `binary/editor/`, the bundled TypeScript compiler, and generated type declarations are development assets and are excluded from exported games.
 
