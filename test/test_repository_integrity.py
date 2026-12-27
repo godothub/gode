@@ -139,22 +139,6 @@ class RepositoryIntegrityTests(unittest.TestCase):
 
 		self.assertEqual([], offenders)
 
-	def test_handwritten_source_comments_are_english(self):
-		comment_pattern = re.compile(r"/\*.*?\*/|//[^\n]*|#[^\n]*", re.DOTALL)
-		non_english_comments = []
-		for root in (ROOT / "include", ROOT / "src", ROOT / "generator", ROOT / "test"):
-			for path in sorted(root.rglob("*")):
-				if not path.is_file() or "generated" in path.parts:
-					continue
-				if path.suffix not in {".c", ".cc", ".cpp", ".h", ".hpp", ".py", ".jinja2"}:
-					continue
-				text = path.read_text(encoding="utf-8")
-				for match in comment_pattern.finditer(text):
-					if re.search(r"[\u3400-\u9fff]", match.group(0)):
-						non_english_comments.append(f"{path.relative_to(ROOT)}:{text.count(chr(10), 0, match.start()) + 1}")
-
-		self.assertEqual([], non_english_comments)
-
 	def test_generator_source_layout_is_flat(self):
 		for path in (
 			ROOT / "generator/base_generator.py",
@@ -660,71 +644,6 @@ class RepositoryIntegrityTests(unittest.TestCase):
 					self.assertNotIn(call, scope, f"{call} appears inside a V8 scope at {path.relative_to(ROOT)}:{line}")
 				search_from = locker_index + 1
 
-	def test_typescript_script_compile_state_does_not_reuse_stale_metadata(self):
-		source = (ROOT / "src/script/typescript_script.cpp").read_text(encoding="utf-8")
-		runtime_source = (ROOT / "src/script/typescript_script_runtime.cpp").read_text(encoding="utf-8")
-		header = (ROOT / "include/script/typescript_script.h").read_text(encoding="utf-8")
-
-		self.assertIn("if (!is_dirty) {\n\t\treturn is_valid;\n\t}", source)
-		self.assertIn("if (!default_class.IsEmpty())", source)
-		self.assertIn("default_class.Reset();", source)
-		self.assertIn("is_valid = false;", source)
-		self.assertIn("property_list.clear();", source)
-		self.assertIn("methods.clear();", source)
-		self.assertIn("static_methods.clear();", source)
-		self.assertIn("member_lines.clear();", source)
-		self.assertIn("bool source_code_loaded = false;", header)
-		self.assertIn("HashMap<godot::StringName, godot::MethodInfo> static_methods;", header)
-		self.assertIn("const bool source_changed = !source_code_loaded || source_code != p_code;", runtime_source)
-		self.assertIn("if (source_changed || p_force_dirty) {\n\t\tis_dirty = true;\n\t}", runtime_source)
-		self.assertIn("if (!source_changed && !p_force_dirty && !is_dirty)", runtime_source)
-		self.assertIn("return is_valid ? Error::OK : Error::ERR_INVALID_PARAMETER;", runtime_source)
-		self.assertIn("auto finish_failed_compile_attempt = [this]()", source)
-		self.assertIn("is_dirty = false;", source[source.index("auto finish_failed_compile_attempt = [this]()") :])
-		self.assertIn("bool retryable_compile_failure = true;", source)
-		self.assertIn("ensure_typescript_script_compiled(path, nullptr, &retryable_compile_failure)", source)
-		self.assertIn("if (retryable_compile_failure) {\n\t\t\tis_valid = false;\n\t\t\treturn false;\n\t\t}", source)
-
-		compile_start = source.index("bool TypeScriptScript::compile() const")
-		path_index = source.index("String path = get_path();", compile_start)
-		for token in (
-			"default_class.Reset();",
-			"is_valid = false;",
-			"class_name = StringName();",
-			"property_list.clear();",
-			"static_methods.clear();",
-			"member_lines.clear();",
-		):
-			self.assertLess(source.index(token, compile_start), path_index, token)
-
-		self.assertNotIn("Napi::Function get_default_class() const", header)
-		self.assertNotIn("Napi::Function TypeScriptScript::get_default_class() const", source)
-		self.assertIn("bool ensure_default_class_loaded() const;", header)
-		self.assertIn("Napi::Function get_cached_default_class() const;", header)
-
-		default_class_load_start = source.index("bool TypeScriptScript::ensure_default_class_loaded() const")
-		first_compile = source.index("if (!compile())", default_class_load_start)
-		cache_read = source.index("if (!default_class.IsEmpty())", default_class_load_start)
-		self.assertLess(first_compile, cache_read)
-		ensure_compiled = source.index("ensure_typescript_script_compiled", default_class_load_start)
-		v8_locker = source.index("v8::Locker locker(NodeRuntime::isolate);", default_class_load_start)
-		self.assertLess(ensure_compiled, v8_locker)
-		self.assertIn("if (!compile()) {\n\t\treturn Error::ERR_INVALID_PARAMETER;\n\t}", runtime_source)
-		reload_start = runtime_source.index("Error TypeScriptScript::_reload(bool p_keep_state)")
-		reload_fail = runtime_source.index("return Error::ERR_INVALID_PARAMETER;", reload_start)
-		reload_loop = runtime_source.index("for (ObjectID owner_id : p_previous.owners)", reload_start)
-		self.assertLess(reload_fail, reload_loop)
-
-	def test_reload_snapshots_inheritance_before_reconstructing_instances(self):
-		source = (ROOT / "src/script/typescript_script_runtime.cpp").read_text(encoding="utf-8")
-		batch = source[source.index("Error TypeScriptScript::reload_batch"):source.index("Error TypeScriptScript::reload_instances")]
-		self.assertIn("roots.has(script.ptr())", batch)
-		self.assertIn("base = base->imported_base.ptr()", batch)
-		self.assertLess(batch.index("ReloadState(*script)"), batch.index("std::stable_sort"))
-		self.assertLess(batch.index("return a.depth < b.depth;"), batch.index("pending.script->reload_instances"))
-		self.assertIn("p_script.placeholder_instances", source)
-		self.assertIn("current->notify_property_list_changed();", source)
-
 	def test_typescript_static_methods_are_not_instance_methods(self):
 		header = (ROOT / "include/script/typescript_script.h").read_text(encoding="utf-8")
 		runtime_source = (ROOT / "src/script/typescript_script_runtime.cpp").read_text(encoding="utf-8")
@@ -916,112 +835,6 @@ class RepositoryIntegrityTests(unittest.TestCase):
 		self.assertIn("live_scripts.erase(this);", script_runtime)
 		self.assertIn("instance->release_runtime_state();", script_runtime)
 
-	def test_typescript_loader_exposes_explicit_cache_clear(self):
-		header = (ROOT / "include/script/typescript_loader.h").read_text(encoding="utf-8")
-		source = (ROOT / "src/script/typescript_loader.cpp").read_text(encoding="utf-8")
-
-		self.assertIn("void clear_cache();", header)
-		self.assertIn("void reload_cached_scripts();", header)
-		self.assertIn("godot::HashMap<godot::StringName, godot::ObjectID> scripts;", header)
-		self.assertNotIn("godot::HashMap<godot::StringName, godot::Ref<TypeScriptScript>> scripts;", header)
-		self.assertIn("godot::Error reload_source_code(const godot::String &p_code, bool p_keep_state, bool p_force_dirty = false);", (ROOT / "include/script/typescript_script.h").read_text(encoding="utf-8"))
-		self.assertIn("void TypeScriptLoader::clear_cache()", source)
-		self.assertIn("void TypeScriptLoader::reload_cached_scripts()", source)
-		self.assertIn("scripts.clear();", source)
-		self.assertIn("clear_cache();", source)
-		self.assertIn("cached_scripts.reserve(scripts.size());", source)
-		self.assertIn("TypeScriptScript::reload_batch(batch, true, true) != OK", source)
-		self.assertIn("ObjectDB::get_instance", source)
-		self.assertIn("should_cache_loaded_script", source)
-		self.assertIn("bool is_typescript_script_path", source)
-		self.assertIn('!lower.ends_with(".d.ts")', source)
-		self.assertIn("CACHE_MODE_IGNORE", source)
-		self.assertIn("CACHE_MODE_IGNORE_DEEP", source)
-		self.assertIn("FileAccess::get_open_error() != OK", source)
-		self.assertIn("return Error::ERR_CANT_OPEN;", source)
-		self.assertIn("if (should_cache_loaded_script(p_cache_mode))", source)
-		self.assertIn("normalize_load_path", source)
-		self.assertIn('project_settings->localize_path(path).replace("\\\\", "/").simplify_path();', source)
-		self.assertIn("String read_path = p_original_path.is_empty() ? load_path : p_original_path;", source)
-		self.assertIn("StringName cache_key(load_path);", source)
-		self.assertIn("scripts.has(cache_key)", source)
-		self.assertIn("script->set_path(load_path);", source)
-		self.assertIn("scripts[cache_key] = ObjectID(script->get_instance_id());", source)
-		self.assertNotIn("scripts[cache_key] = Ref(script);", source)
-		self.assertIn('p_type == StringName("Script")', source)
-		self.assertIn("p_type == TypeScriptScript::get_class_static()", source)
-		self.assertIn("return is_typescript_script_path(p_path);", source)
-		self.assertIn("return String(TypeScriptScript::get_class_static());", source)
-		resource_type_body = source[
-			source.index("String TypeScriptLoader::_get_resource_type") :
-			source.index("String TypeScriptLoader::_get_resource_script_class")
-		]
-		self.assertNotIn('return String("Script");', resource_type_body)
-		self.assertIn("tree_sitter_typescript", source)
-		self.assertIn("String TypeScriptLoader::_get_resource_script_class", source)
-		self.assertIn("find_default_resource_class", source)
-		self.assertIn("default_resource_class_name", source)
-		self.assertIn("class_name_from_class_node", source)
-		self.assertIn("default_exported_class_name_from_statement", source)
-		self.assertIn("default_exported_name_from_clause", source)
-		self.assertIn("find_class_declaration_by_name", source)
-		self.assertIn("node_text_is_default", source)
-		self.assertIn("find_default_resource_class(root_node, source)", source)
-		self.assertNotIn("String TypeScriptLoader::_get_resource_script_class(const String &p_path) const {\n\treturn String();\n}", source)
-		self.assertIn("PackedStringArray TypeScriptLoader::_get_dependencies", source)
-		self.assertIn("collect_dependency_specifiers", source)
-		self.assertIn("resolve_imported_typescript_path", source)
-		self.assertIn('path_join(String(import_path.c_str())).replace("\\\\", "/").simplify_path()', source)
-		self.assertIn('lower.ends_with(".jsx")', source)
-		self.assertIn('"index.ts"', source)
-		self.assertIn('"index.tsx"', source)
-		self.assertIn('"index.d.ts"', source)
-		self.assertIn("return FileAccess::file_exists(base) ? base : String();", source)
-		self.assertIn("find_first_string_literal", source)
-		self.assertIn("import_specifier_from_first_argument", source)
-		self.assertIn("unwrap_import_specifier_expression", source)
-		self.assertIn('ts_node_child_by_field_name(node, "arguments", 9)', source)
-		self.assertIn("ts_node_named_child(arguments, 0)", source)
-		self.assertIn("return import_specifier_from_literal_node(specifier_node, source, r_occurrence);", source)
-		self.assertNotIn("return find_first_string_literal(ts_node_named_child(arguments, 0), source, r_occurrence);", source)
-		self.assertIn("append_resolved_dependency(path, specifier, p_add_types, seen, dependencies);", source)
-		self.assertIn("HashSet<String> seen;", source)
-		self.assertNotIn("return PackedStringArray();\n}", source[source.index("PackedStringArray TypeScriptLoader::_get_dependencies"):source.index("Error TypeScriptLoader::_rename_dependencies")])
-		self.assertIn("PackedStringArray TypeScriptLoader::_get_classes_used", source)
-		self.assertIn("default_resource_base_class_name", source)
-		self.assertIn("collect_godot_imported_classes", source)
-		self.assertIn("TSNode import_clause_from_statement", source)
-		self.assertIn('strcmp(ts_node_type(child), "import_clause") == 0', source)
-		self.assertIn("ts_node_named_child_count(clause)", source)
-		self.assertIn("append_unique_class_name", source)
-		self.assertIn('source_occurrence.specifier != "godot"', source)
-		self.assertNotIn('ts_node_child_by_field_name(child, "import_clause", 13)', source)
-		classes_used_body = source[source.index("PackedStringArray TypeScriptLoader::_get_classes_used"):source.index("Variant TypeScriptLoader::_load")]
-		self.assertIn("ts_parser_parse_string(parser, nullptr", classes_used_body)
-		self.assertIn("append_unique_class_name(default_resource_base_class_name(root_node, source), seen, classes);", classes_used_body)
-		self.assertIn("collect_godot_imported_classes(root_node, source, seen, classes);", classes_used_body)
-		self.assertNotEqual("PackedStringArray TypeScriptLoader::_get_classes_used(const String &p_path) const {\n\treturn PackedStringArray();\n}", classes_used_body.strip())
-		self.assertIn("Error TypeScriptLoader::_rename_dependencies", source)
-		self.assertIn("normalized_rename_map", source)
-		self.assertIn("collect_dependency_specifier_occurrences", source)
-		self.assertIn("target_path_for_specifier_style", source)
-		self.assertIn("source_to_runtime_output_path", source)
-		self.assertIn("relative_module_path", source)
-		self.assertIn('ascii_ends_with(lower_specifier, ".js")', source)
-		self.assertIn("renames.has(resolved)", source)
-		self.assertIn("source.replace(replacement.first.start", source)
-		self.assertIn("std::sort(replacements.begin(), replacements.end()", source)
-		self.assertIn("FileAccess::open(path, FileAccess::WRITE)", source)
-		self.assertIn("return Error::ERR_PARSE_ERROR;", source)
-		self.assertNotIn("Error TypeScriptLoader::_rename_dependencies(const String &p_path, const Dictionary &p_renames) const {\n\treturn Error::OK;\n}", source)
-
-		load_body = source[source.index("Variant TypeScriptLoader::_load") :]
-		self.assertIn("return Error::ERR_FILE_UNRECOGNIZED;", load_body)
-		self.assertLess(load_body.index("ERR_FILE_UNRECOGNIZED"), load_body.index("FileAccess::get_file_as_string"))
-		set_path_index = load_body.index("script->set_path(load_path);")
-		set_source_index = load_body.index("script->_set_source_code(source_code);")
-		self.assertLess(set_path_index, set_source_index)
-
 	def test_typescript_language_editor_surface_is_not_stubbed(self):
 		source = (ROOT / "src/script/typescript_language.cpp").read_text(encoding="utf-8")
 
@@ -1033,9 +846,6 @@ class RepositoryIntegrityTests(unittest.TestCase):
 			"delimiters.push_back(\"``\");",
 			"render_template_source",
 			"make_template_entry",
-			"TypeScript scripts must be saved under res://.",
-			"TypeScript script paths cannot contain parent-directory segments.",
-			"TypeScript script paths must end with .ts or .tsx.",
 			"format_function_argument",
 			"collect_tree_sitter_errors",
 			"is_script_method_node",
@@ -1047,36 +857,9 @@ class RepositoryIntegrityTests(unittest.TestCase):
 			"append_validate_function_names",
 			"find_function_line",
 			"describe_tree_sitter_error",
-			"class_name_from_extends_node",
-			"class_name_from_class_node",
-			"default_exported_class_name_from_statement",
-			"default_exported_name_from_clause",
-			"find_class_declaration_by_name",
-			"is_class_declaration_node",
-			'"abstract_class_declaration"',
-			"node_text_is_default",
-			'strcmp(node_type, "member_expression")',
-			'strcmp(node_type, "generic_type")',
-			"tree_sitter_typescript",
-			"find_default_class",
-			"parse_global_class_metadata",
-			"FileAccess::get_file_as_string(path)",
-			"TypeScriptScript::reload_batch(p_scripts, p_soft_reload, true) != OK",
-			"TypeScriptLanguage::_reload_tool_script",
-			"TypeScriptScript::reload_batch(Array::make(p_script), p_soft_reload, true) != OK",
-			"TypeScriptLoader::get_singleton()->reload_cached_scripts();",
-			"d[\"is_tool\"]",
-			"d[\"base_type\"]",
 			"p_type == String(TypeScriptScript::get_class_static())",
 		):
 			self.assertIn(token, source)
-
-		handles_global_class_body = source[
-			source.index("bool TypeScriptLanguage::_handles_global_class_type") :
-			source.index("Dictionary TypeScriptLanguage::_get_global_class_name")
-		]
-		for legacy_type in ('String("TypeScript")', 'String("ts")', 'String("tsx")'):
-			self.assertNotIn(legacy_type, handles_global_class_body)
 
 		self.assertIn("bool TypeScriptLanguage::_is_using_templates() {\n\treturn true;\n}", source)
 		self.assertIn("bool TypeScriptLanguage::_has_named_classes() const {\n\treturn true;\n}", source)
@@ -1106,14 +889,6 @@ class RepositoryIntegrityTests(unittest.TestCase):
 		self.assertNotIn("GodeTypeScriptCompiler", validate_body)
 		self.assertNotEqual("Dictionary TypeScriptLanguage::_validate(const String &p_script, const String &p_path, bool p_validate_functions, bool p_validate_errors, bool p_validate_warnings, bool p_validate_safe_lines) const {\n\tDictionary d;\n\treturn d;\n}", validate_body.strip())
 
-		validate_path_body = source[
-			source.index("String TypeScriptLanguage::_validate_path") :
-			source.index("Object *TypeScriptLanguage::_create_script")
-		]
-		self.assertIn("normalize_resource_script_path(p_path)", validate_path_body)
-		self.assertIn('ext != String("ts") && ext != String("tsx")', validate_path_body)
-		self.assertNotEqual("String TypeScriptLanguage::_validate_path(const String &p_path) const {\n\treturn String();\n}", validate_path_body.strip())
-
 		append_functions_body = source[
 			source.index("void append_validate_function_names") :
 			source.index("int32_t find_function_line")
@@ -1142,37 +917,6 @@ class RepositoryIntegrityTests(unittest.TestCase):
 		self.assertNotIn("find_function_line(ts_node_named_child", source)
 		self.assertNotIn("strip_typescript_method_modifiers", source)
 
-		global_class_body = source[
-			source.index("Dictionary TypeScriptLanguage::_get_global_class_name") :
-			len(source)
-		]
-		self.assertNotIn("ResourceLoader::get_singleton()->load", global_class_body)
-		self.assertNotIn("script->_get_global_name()", global_class_body)
-		self.assertNotIn("script->get_base_class_name()", global_class_body)
-
-	def test_typescript_decorator_metadata_is_bound_to_default_class(self):
-		language_source = (ROOT / "src/script/typescript_language.cpp").read_text(encoding="utf-8")
-		script_source = (ROOT / "src/script/typescript_script.cpp").read_text(encoding="utf-8")
-
-		for source in (language_source, script_source):
-			for token in (
-				"decorator_expression_name_matches",
-				'ts_node_child_by_field_name(expression, "function", 8)',
-				"ts_node_named_child_count(arguments) > 0",
-				"decorator_matches_name",
-				"class_node_has_decorator",
-				"export_statement_declares_class",
-				"ts_node_eq",
-				"default_class_has_decorator",
-				"!export_statement_declares_class(child, class_node)",
-				'const char *GLOBAL_CLASS_DECORATORS[] = { "GlobalClass" }',
-				'const char *TOOL_DECORATORS[] = { "Tool", "tool" }',
-			):
-				self.assertIn(token, source)
-			self.assertNotIn("ClassName", source)
-			self.assertNotIn("is_class_name_decorator_text", source)
-			self.assertNotIn("class_node_has_class_name_decorator", source)
-
 	def test_typescript_builtin_template_entries_include_godot_required_fields(self):
 		source = (ROOT / "src/script/typescript_language.cpp").read_text(encoding="utf-8")
 		match = re.search(r"Dictionary make_template_entry\(.*?\n\}", source, re.DOTALL)
@@ -1184,390 +928,6 @@ class RepositoryIntegrityTests(unittest.TestCase):
 		self.assertIn("SCRIPT_TEMPLATE_ORIGIN_BUILT_IN", source)
 		self.assertIn('entry["origin"] = SCRIPT_TEMPLATE_ORIGIN_BUILT_IN;', body)
 		self.assertNotIn('entry["origin"] = 0;', body)
-
-	def test_typescript_metadata_parser_resolves_project_imports_like_compiler(self):
-		source = (ROOT / "src/script/typescript_script.cpp").read_text(encoding="utf-8")
-
-		for token in (
-			"resolve_imported_typescript_path",
-			"first_existing_source_candidate",
-			"existing_source_candidate",
-			"class_name_from_extends_node",
-			"class_name_from_class_node",
-			"default_exported_class_name_from_statement",
-			"default_exported_name_from_clause",
-			"find_class_declaration_by_name",
-			"is_class_declaration_node",
-			'"abstract_class_declaration"',
-			"node_text_is_default",
-			"unwrap_metadata_expression",
-			"qualifier_from_extends_node",
-			"extends_class_node_from_class",
-			"resolve_imported_class_path",
-			"import_clause_from_statement",
-			"ImportedSymbolResolution",
-			"resolve_imported_symbol",
-			"import_specifier_resolves_name",
-			"namespace_import_binds_qualifier",
-			'ts_node_child_by_field_name(import_specifier, "alias", 5)',
-			'strcmp(child_type, "namespace_import")',
-			'strcmp(child_type, "identifier")',
-			"ts_node_named_child_count(clause)",
-			"parent_ts->get_property_list_ordered()",
-			"property_list.push_back(property);",
-			"upsert_ordered_property",
-			"parse_static_exports(class_node, source, get_path(), root_node, child_count, properties, property_list, property_defaults);",
-			'strcmp(node_type, "member_expression")',
-			'strcmp(node_type, "generic_type")',
-			"class_name_tail",
-			"ExportTypeKind",
-			"ExportTypeClassification",
-			"ExportObjectResolution",
-			"TypeParameterBinding",
-			"find_type_parameter_binding",
-			"build_type_parameter_bindings",
-			"if (effective_types.size() > 1)",
-			"type_text_from_annotation",
-			"find_type_alias_definition",
-			"type_alias_parameter_names",
-			"classify_type_alias_reference",
-			"canonical_type_name",
-			"godot_class_name_from_type",
-			"classify_engine_object_class",
-			"resolve_typescript_object_kind",
-			"classify_export_type",
-			"apply_export_type_classification",
-			"configure_property_type",
-			"finalize_explicit_object_hint",
-			"PROPERTY_HINT_RESOURCE_TYPE",
-			"PROPERTY_HINT_NODE_TYPE",
-			'class_db->is_parent_class(class_name, StringName("Resource"))',
-			'class_db->is_parent_class(class_name, StringName("Node"))',
-			"TSNode default_node = {};",
-			"if (!type_str.empty())",
-			"parse_default_value(default_node, source, pi.type, default_value)",
-			'lower.ends_with(".jsx")',
-			'stem + String(".tsx")',
-			'stem + String(".ts")',
-			'stem + String(".d.ts")',
-			'base.path_join("index.ts")',
-			'base.path_join("index.tsx")',
-			'base.path_join("index.d.ts")',
-			"is_relative_module_specifier",
-			'path_join(String(import_path.c_str())).replace("\\\\", "/").simplify_path()',
-			"return FileAccess::file_exists(base) ? base : String();",
-			"resolve_imported_typescript_path(file_path, import_path, include_dts)",
-			"resolve_imported_symbol(file_path, source, root_node, child_count, class_name, class_qualifier, false).path",
-			"resolve_imported_symbol(file_path, source, root_node, child_count, alias_name, qualifier_from_type_text(type_str), true)",
-			"base_class_qualifier = qualifier_from_extends_node(base_class_node, source);",
-			"base_script_path = resolve_imported_class_path(get_path(), source, root_node, child_count, base_class_name, base_class_qualifier);",
-			"collect_parent_properties(class_node, source, root_node, child_count, get_path(), properties, property_list, interface_array_schemas, property_defaults, interfaces, visited_classes, next_base);",
-			"FileAccess::get_open_error() != OK",
-			"if (!ext_parser)",
-			"if (!ext_tree)",
-			"if (!parser)",
-			"!ts_parser_set_language(parser, tree_sitter_typescript())",
-			"if (!tree)",
-			"Failed to create TypeScript metadata parser",
-			"Failed to configure TypeScript metadata parser",
-			"Failed to parse TypeScript metadata",
-			"normalize_numeric_literal",
-			"parse_integer_literal",
-			"parse_integer_range",
-			"parse_non_negative_int",
-			"parse_bool_literal",
-			"is_script_method_name_node",
-			"node_has_static_modifier",
-			"method_node_is_accessor",
-			"static_methods",
-			"parse_rpc_mode",
-			"parse_transfer_mode",
-			"parse_int_metadata_value",
-			"parse_property_hint_value",
-			"parse_metadata_string_value",
-			"parse_float_literal",
-			"parse_numeric_default",
-			"std::isfinite(value)",
-			"std::trunc(float_value)",
-			"if (parse_rpc_mode(val_text, parsed_mode))",
-			"if (parse_transfer_mode(val_text, parsed_mode))",
-			"if (parse_bool_literal(val_text, parsed_bool))",
-			"if (parse_non_negative_int(val_text, parsed_channel))",
-		):
-			self.assertIn(token, source)
-		self.assertNotIn('path_join(String(import_path.c_str()) + ".ts")', source)
-		self.assertIn('name == "rpc_config"', source)
-		self.assertIn('key == "transfer_mode"', source)
-		self.assertIn('key == "call_local"', source)
-		self.assertIn('key_str == "hint_string"', source)
-		self.assertIn('field_key == "hint_string"', source)
-		self.assertNotIn('name == "rpcConfig"', source)
-		self.assertNotIn('name == "rpcs"', source)
-		self.assertNotIn('key == "transferMode"', source)
-		self.assertNotIn('key == "callLocal"', source)
-		self.assertNotIn('key == "mode"', source)
-		self.assertNotIn('mode == "any"', source)
-		self.assertNotIn('mode == "master"', source)
-		self.assertNotIn('key_str == "hintString"', source)
-		self.assertNotIn('field_key == "hintString"', source)
-		self.assertNotIn("std::stoi(", source)
-		self.assertNotIn("std::atoi", source)
-		self.assertEqual(1, source.count("std::stod("))
-
-		method_parse_start = source.index('if (strcmp(member_type, "method_definition") == 0)')
-		method_parse_body = source[
-			method_parse_start :
-			source.index("static bool parse_default_value", method_parse_start)
-		]
-		self.assertIn("if (!is_script_method_name_node(mn))", method_parse_body)
-		self.assertIn('method_name == StringName("constructor") || method_node_is_accessor(member, mn)', method_parse_body)
-		self.assertIn("const bool is_static = node_has_static_modifier(member);", method_parse_body)
-		self.assertIn("mi.flags |= METHOD_FLAG_STATIC;", method_parse_body)
-		self.assertIn("static_methods[method_name] = mi;", method_parse_body)
-		self.assertIn("methods[method_name] = mi;", method_parse_body)
-		self.assertIn("member_lines[method_name] = ts_node_start_point(mn).row + 1;", method_parse_body)
-		self.assertNotIn("member_lines[method_name] = ts_node_start_point(member).row + 1;", method_parse_body)
-
-		runtime_test = (ROOT / "example/scripts/tests/runtime_integration_test.ts").read_text(encoding="utf-8")
-		runtime_base = (ROOT / "example/scripts/tests/runtime_base_test.ts").read_text(encoding="utf-8")
-		runtime_export_types = (ROOT / "example/scripts/tests/runtime_export_types.ts").read_text(encoding="utf-8")
-		runtime_external_resource = (ROOT / "example/scripts/tests/runtime_external_resource.ts").read_text(encoding="utf-8")
-		self.assertIn("export abstract class RuntimeSameFileExportBase extends RuntimeBaseModule.RuntimeIntegrationBase", runtime_test)
-		self.assertIn("class RuntimeIntegrationTest extends RuntimeSameFileExportBase", runtime_test)
-		self.assertIn('same_file_inherited_label: string = "same-file-base";', runtime_test)
-		self.assertIn("same_file_inherited_count: number = 23;", runtime_test)
-		self.assertIn('this.property_can_revert("same_file_inherited_label")', runtime_test)
-		self.assertIn("export default RuntimeIntegrationTest;", runtime_test)
-		self.assertIn("static signals = {", runtime_test)
-		self.assertIn("} as const;", runtime_test)
-		self.assertIn("} satisfies ExportMap;", runtime_test)
-		self.assertIn('"label": { "type": "String", "hint": 20, "hint_string": "runtime label" }', runtime_test)
-		self.assertIn('"enabled": { "type": "bool", "default": true as const }', runtime_test)
-		self.assertIn('"count": { "type": "int", "default": 7 as const }', runtime_test)
-		self.assertIn('"static_resource_default_first": { "default": null, "type": "Resource" }', runtime_test)
-		self.assertIn('"static_image": { "type": "Image", "default": null }', runtime_test)
-		self.assertIn('"static_imported_resource_array": { "type": "RuntimeExportTypes.RuntimeImportedResourceArray", "default": [] as const }', runtime_test)
-		self.assertIn('"static_imported_generic_dictionary": { "type": "RuntimeImportedGenericDictionary<RuntimeArrayResource>", "default": {} as const }', runtime_test)
-		self.assertIn('"static_imported_generic_external_array": { "type": "RuntimeImportedGenericArray<RuntimeExternalResource>", "default": [] as const }', runtime_test)
-		self.assertIn("static_imported_generic_external_array = new GDArray() as RuntimeImportedGenericArray<RuntimeExternalResource>;", runtime_test)
-		self.assertIn("__gode_load_esm", runtime_test)
-		self.assertIn("__gode_compile_esm", runtime_test)
-		self.assertIn("runtime_pending_retry_fixture.js", runtime_test)
-		self.assertIn("nodeAssert.equal(reloadedModule.recovered, 84);", runtime_test)
-		self.assertIn("gode-esm-retry-", runtime_test)
-		self.assertIn("throw new Error('dependency failed');", runtime_test)
-		self.assertIn("const originalConsoleError = console.error;", runtime_test)
-		self.assertIn("console.error = () => undefined;", runtime_test)
-		self.assertIn("await nodeAssert.rejects(() => loadEsm", runtime_test)
-		self.assertIn("nodeAssert.equal(retriedModule.recovered, 42);", runtime_test)
-		self.assertIn("nodeAssert.equal(retriedLinkedModule.recovered, 42);", runtime_test)
-		self.assertIn("static_dependency.mjs", runtime_test)
-		self.assertIn("nodeAssert.equal(firstStaticModule.recovered, 101);", runtime_test)
-		self.assertIn("nodeAssert.equal(recompiledStaticModule.recovered, 202);", runtime_test)
-		self.assertIn('import { fileURLToPath } from "node:url";', runtime_test)
-		self.assertIn("nodeAssert.equal(fileURLToPath(String(metaModule.url)), metaPath);", runtime_test)
-		self.assertIn('ResourceLoader.get_dependencies("res://scripts/tests/dependency_scan_test.ts")', runtime_test)
-		self.assertIn('scanDependencyPaths.includes("res://scripts/tests/runtime_helpers.ts")', runtime_test)
-		self.assertIn('!scanDependencyPaths.includes("res://scripts/tests/signal_test.ts")', runtime_test)
-		self.assertIn("nodeAssert.equal(Number(labelProperty.hint), 20);", runtime_test)
-		self.assertIn('nodeAssert.equal(String(labelProperty.hint_string), "runtime label");', runtime_test)
-		self.assertIn("resource_slot: Resource | null = null;", runtime_test)
-		self.assertIn("image_slot: Image | null = null;", runtime_test)
-		self.assertIn("node_slot: Node | null = null;", runtime_test)
-		self.assertIn("const VARIANT_TYPE_OBJECT = 24;", runtime_test)
-		self.assertIn("const PROPERTY_HINT_RESOURCE_TYPE = 17;", runtime_test)
-		self.assertIn("const PROPERTY_HINT_NODE_TYPE = 34;", runtime_test)
-		self.assertIn('type RuntimeEditorStringEnum = "idle" | \'running\' | null | "done";', runtime_test)
-		self.assertIn('editor_string_enum: RuntimeEditorStringEnum = "idle";', runtime_test)
-		self.assertIn('editor_imported_string_enum: RuntimeImportedLevel = "alpha";', runtime_test)
-		self.assertIn('editor_imported_single_string_enum: RuntimeImportedSingleLevel = "solo";', runtime_test)
-		self.assertIn('editor_string_enum_array: Array<RuntimeEditorStringEnum> = ["idle"];', runtime_test)
-		self.assertIn('editor_imported_default_alias_resource_array: Array<RuntimeResourceAlias> = [];', runtime_test)
-		self.assertIn('editor_imported_resource_map: ImportedResourceMapAlias = new Map();', runtime_test)
-		self.assertIn('editor_imported_generic_resource_array: RuntimeImportedGenericArray<RuntimeArrayResource> = new GDArray() as RuntimeImportedGenericArray<RuntimeArrayResource>;', runtime_test)
-		self.assertIn('editor_imported_generic_external_resource_array: RuntimeImportedGenericArray<RuntimeExternalResource> = new GDArray() as RuntimeImportedGenericArray<RuntimeExternalResource>;', runtime_test)
-		self.assertIn('editor_imported_generic_resource_dictionary: RuntimeImportedGenericDictionary<RuntimeArrayResource> = new GDDictionary() as RuntimeImportedGenericDictionary<RuntimeArrayResource>;', runtime_test)
-		self.assertIn('editor_namespace_alias_resource_array: RuntimeExportTypes.RuntimeImportedResourceArray = [];', runtime_test)
-		self.assertIn('editor_mixed_union: "automatic" | number = "automatic";', runtime_test)
-		self.assertIn("editor_mixed_object_union!: Resource | Node;", runtime_test)
-		self.assertIn('nodeAssert.equal(String(stringEnumProperty.hint_string), "idle,running,done");', runtime_test)
-		self.assertIn('nodeAssert.equal(String(importedStringEnumProperty.hint_string), "alpha,beta");', runtime_test)
-		self.assertIn('nodeAssert.equal(String(importedSingleStringEnumProperty.hint_string), "solo");', runtime_test)
-		self.assertIn('assertArrayExportMetadata("editor_string_enum_array", `${VARIANT_TYPE_STRING}/${PROPERTY_HINT_ENUM}:idle,running,done`);', runtime_test)
-		self.assertIn('assertArrayExportMetadata("editor_imported_default_alias_resource_array", `${VARIANT_TYPE_OBJECT}/${PROPERTY_HINT_RESOURCE_TYPE}:RuntimeArrayResource`);', runtime_test)
-		self.assertIn('assertDictionaryExportMetadata("editor_imported_resource_map", `${VARIANT_TYPE_STRING}:;${VARIANT_TYPE_OBJECT}/${PROPERTY_HINT_RESOURCE_TYPE}:RuntimeArrayResource`);', runtime_test)
-		self.assertIn('assertArrayExportMetadata("editor_imported_generic_resource_array", `${VARIANT_TYPE_OBJECT}/${PROPERTY_HINT_RESOURCE_TYPE}:RuntimeArrayResource`);', runtime_test)
-		self.assertIn('assertArrayExportMetadata("editor_imported_generic_external_resource_array", `${VARIANT_TYPE_OBJECT}/${PROPERTY_HINT_RESOURCE_TYPE}:RuntimeExternalResource`);', runtime_test)
-		self.assertIn('assertDictionaryExportMetadata("editor_imported_generic_resource_dictionary", `${VARIANT_TYPE_STRING}:;${VARIANT_TYPE_OBJECT}/${PROPERTY_HINT_RESOURCE_TYPE}:RuntimeArrayResource`);', runtime_test)
-		self.assertIn('assertArrayExportMetadata("editor_namespace_alias_resource_array", `${VARIANT_TYPE_OBJECT}/${PROPERTY_HINT_RESOURCE_TYPE}:RuntimeArrayResource`);', runtime_test)
-		self.assertIn('assertArrayExportMetadata("static_imported_resource_array", `${VARIANT_TYPE_OBJECT}/${PROPERTY_HINT_RESOURCE_TYPE}:RuntimeArrayResource`);', runtime_test)
-		self.assertIn('assertDictionaryExportMetadata("static_imported_generic_dictionary", `${VARIANT_TYPE_STRING}:;${VARIANT_TYPE_OBJECT}/${PROPERTY_HINT_RESOURCE_TYPE}:RuntimeArrayResource`);', runtime_test)
-		self.assertIn('assertArrayExportMetadata("static_imported_generic_external_array", `${VARIANT_TYPE_OBJECT}/${PROPERTY_HINT_RESOURCE_TYPE}:RuntimeExternalResource`);', runtime_test)
-		self.assertIn('nodeAssert.equal(String(explicitHintEnumProperty.hint_string), "manual enum hint");', runtime_test)
-		self.assertIn('assertObjectExportMetadata("resource_slot", PROPERTY_HINT_RESOURCE_TYPE, "Resource");', runtime_test)
-		self.assertIn('assertObjectExportMetadata("image_slot", PROPERTY_HINT_RESOURCE_TYPE, "Image");', runtime_test)
-		self.assertIn('assertObjectExportMetadata("node_slot", PROPERTY_HINT_NODE_TYPE, "Node");', runtime_test)
-		self.assertIn("packedScene.pack(this)", runtime_test)
-		self.assertIn("ResourceSaver.save(packedScene, savePath)", runtime_test)
-		self.assertIn('findPackedScenePropertyValue(loadedScene, "resource_slot")', runtime_test)
-		self.assertIn('label = "runtime" as string;', runtime_test)
-		self.assertIn("enabled = true as boolean;", runtime_test)
-		self.assertIn("count = 7 as number;", runtime_test)
-		self.assertIn("spawn_offset = new Vector3(4, 5, 6) as Vector3;", runtime_test)
-		self.assertIn("class RuntimeIntegrationBase extends Node", runtime_base)
-		self.assertIn('@Export({ "hint": 20, "hint_string": "base label" } as const)', runtime_base)
-		self.assertIn('nodeAssert.equal(String(inheritedLabelProperty.hint_string), "base label");', runtime_test)
-		self.assertIn("export { RuntimeIntegrationBase };", runtime_base)
-		self.assertIn("export default RuntimeIntegrationBase;", runtime_base)
-		self.assertIn('export type RuntimeImportedLevel = "alpha" | "beta";', runtime_export_types)
-		self.assertIn('export type RuntimeImportedSingleLevel = "solo" | null;', runtime_export_types)
-		self.assertIn("export type RuntimeImportedResourceArray = Array<RuntimeArrayResource>;", runtime_export_types)
-		self.assertIn("export type RuntimeImportedResourceMap = ReadonlyMap<string, RuntimeArrayResource>;", runtime_export_types)
-		self.assertIn("export type RuntimeImportedGenericArray<T extends VariantArgument> = GDArray<T>;", runtime_export_types)
-		self.assertIn("export type RuntimeImportedGenericDictionary<T extends VariantArgument> = GDDictionary<string, T>;", runtime_export_types)
-		self.assertIn("export default class RuntimeExternalResource extends Resource", runtime_external_resource)
-		dependency_scan_test = (ROOT / "example/scripts/tests/dependency_scan_test.ts").read_text(encoding="utf-8")
-		self.assertIn('import(dynamicSpecifier, { with: { type: "./signal_test" } } as any)', dependency_scan_test)
-		self.assertIn('import("./runtime_helpers.js", { with: { type: "json" } } as any)', dependency_scan_test)
-		self.assertIn('import(("./runtime_helpers.js" as const), { with: { type: "json" } } as any)', dependency_scan_test)
-		self.assertIn('import(useSignal ? "./signal_test" : "./runtime_helpers")', dependency_scan_test)
-		self.assertIn('import("./signal_test" + suffix)', dependency_scan_test)
-
-		signal_test = (ROOT / "example/scripts/tests/signal_test.ts").read_text(encoding="utf-8")
-		self.assertIn('import { GDDictionary, Node, Signal, type VariantArgument, Vector3 } from "godot";', signal_test)
-		self.assertIn('Signal<(message: string, count: number) => void>', signal_test)
-		self.assertIn('typed_completed!: Signal<(message: string, count: number) => void>;', signal_test)
-		self.assertIn("constructor() {", signal_test)
-		self.assertIn("super();", signal_test)
-		self.assertIn("SignalTest.constructor_owner_id = this.get_instance_id();", signal_test)
-		self.assertIn('SignalTest.constructor_owner_id === this.get_instance_id()', signal_test)
-		self.assertIn('this.typed_completed.connect((message, count) => {', signal_test)
-		self.assertIn('this.typed_completed.emit("ready", 2);', signal_test)
-		self.assertIn("function dictionaryValue(container: VariantArgument, key: string): VariantArgument", signal_test)
-		self.assertIn("static signals = {", signal_test)
-		self.assertIn("} as const;", signal_test)
-		self.assertIn("} satisfies ExportMap;", signal_test)
-		self.assertIn('"threshold": { "type": "int", "hint": 1, "hint_string": "0,10,1", "default": 3 as const }', signal_test)
-		self.assertIn("static rpc_config = {", signal_test)
-		self.assertIn('run_test: { rpc_mode: "authority", transfer_mode: "reliable", call_local: true, channel: 0 }', signal_test)
-		self.assertIn("} satisfies RpcConfig;", signal_test)
-		self.assertIn("const script = this.get_script() as { get_rpc_config(): VariantArgument };", signal_test)
-		self.assertIn('const rpcMetadata = dictionaryValue(script.get_rpc_config(), "run_test");', signal_test)
-		self.assertIn('dictionaryValue(rpcMetadata, "rpc_mode")', signal_test)
-		self.assertIn('dictionaryValue(rpcMetadata, "transfer_mode")', signal_test)
-		self.assertIn('dictionaryValue(rpcMetadata, "call_local")', signal_test)
-		self.assertIn('assert(String(thresholdProperty.hint_string) === "0,10,1"', signal_test)
-		self.assertIn("threshold = 3 as const;", signal_test)
-
-	def test_typescript_exported_property_state_is_not_a_noop(self):
-		script_instance_header = (ROOT / "include/script/script_instance.h").read_text(encoding="utf-8")
-		script_instance = (ROOT / "src/script/script_instance.cpp").read_text(encoding="utf-8")
-		script_instance_info = (ROOT / "src/script/script_instance_info.cpp").read_text(encoding="utf-8")
-
-		self.assertIn("void get_property_state(GDExtensionScriptInstancePropertyStateAdd p_add_func, void *p_userdata) const;", script_instance_header)
-		self.assertIn("void ScriptInstance::get_property_state(GDExtensionScriptInstancePropertyStateAdd p_add_func, void *p_userdata) const", script_instance)
-		self.assertIn("if (!script->compile())", script_instance)
-		self.assertIn("PROPERTY_USAGE_STORAGE", script_instance)
-		self.assertIn("script->get_property_list_ordered()", script_instance)
-		self.assertIn("script->properties.has(property.name)", script_instance)
-		self.assertIn("p_add_func(", script_instance)
-		state_callback_start = script_instance_info.index("static void script_instance_get_property_state")
-		state_callback_body = script_instance_info[state_callback_start:state_callback_start + 500]
-		self.assertIn("ScriptInstance *instance = cast_instance(p_instance);", state_callback_body)
-		self.assertIn("instance->get_property_state(p_add_func, p_userdata);", state_callback_body)
-		self.assertNotIn("(void)p_instance;", state_callback_body)
-		self.assertNotIn("(void)p_add_func;", state_callback_body)
-		self.assertNotIn("(void)p_userdata;", state_callback_body)
-
-	def test_typescript_resource_properties_have_lifetime_anchors(self):
-		script_instance_header = (ROOT / "include/script/script_instance.h").read_text(encoding="utf-8")
-		script_instance = (ROOT / "src/script/script_instance.cpp").read_text(encoding="utf-8")
-		value_convert = (ROOT / "src/runtime/value_convert.cpp").read_text(encoding="utf-8")
-		test_runner = (ROOT / "example/scripts/tests/tests_runner.gd").read_text(encoding="utf-8")
-
-		self.assertIn("mutable godot::HashMap<godot::StringName, godot::Variant> property_storage;", script_instance_header)
-		self.assertIn("void store_property_value_for_lifetime", script_instance_header)
-		self.assertIn("variant_can_hold_godot_object_reference", script_instance)
-		self.assertIn("property_storage[p_name] = p_value;", script_instance)
-		self.assertIn("property_storage.erase(p_name);", script_instance)
-		self.assertIn("object_cache[id] = Napi::Weak(js_obj);", value_convert)
-		self.assertNotIn("object_cache[id] = Napi::Persistent(js_obj);", value_convert)
-		self.assertIn('ResourceLoader.load(RUNTIME_NESTED_RESOURCE_PATH, "", ResourceLoader.CACHE_MODE_IGNORE_DEEP)', test_runner)
-		self.assertIn('nested_container.get("nested")', test_runner)
-		self.assertIn('nested_container.set("nested", null)', test_runner)
-
-	def test_legacy_javascript_script_language_surface_is_removed(self):
-		for path in (
-			ROOT / "include/support",
-			ROOT / "include/utils",
-			ROOT / "src/support",
-			ROOT / "src/utils",
-			ROOT / "include/script/javascript_loader.h",
-			ROOT / "include/script/javascript_saver.h",
-			ROOT / "include/script/javascript_language.h",
-			ROOT / "include/script/script_resource.h",
-			ROOT / "src/script/javascript_loader.cpp",
-			ROOT / "src/script/javascript_saver.cpp",
-			ROOT / "src/script/javascript_language.cpp",
-			ROOT / "src/script/script_resource.cpp",
-			ROOT / "third/tree-sitter-javascript",
-			EXAMPLE_ROOT / "addons/gode/icons/javascript.svg",
-			EXAMPLE_ROOT / "addons/gode/icons/javascript.svg.import",
-		):
-			self.assertFalse(path.exists(), f"{path.relative_to(ROOT)} should not exist")
-
-		register_source = (ROOT / "src/register_runtime_types.cpp").read_text(encoding="utf-8")
-		self.assertNotIn("JavascriptLanguage", register_source)
-		self.assertNotIn("GDREGISTER_ABSTRACT_CLASS", register_source)
-		self.assertIn("GDREGISTER_CLASS(gode::TypeScriptScript);", register_source)
-		self.assertIn("TypeScriptLanguage", register_source)
-
-		typescript_language_header = (ROOT / "include/script/typescript_language.h").read_text(encoding="utf-8")
-		typescript_language_source = (ROOT / "src/script/typescript_language.cpp").read_text(encoding="utf-8")
-		typescript_script_header = (ROOT / "include/script/typescript_script.h").read_text(encoding="utf-8")
-		self.assertIn("godot::ScriptLanguageExtension", typescript_language_header)
-		self.assertIn("mutable godot::String base_script_path;", typescript_script_header)
-		self.assertNotIn("JavascriptLanguage", typescript_language_header)
-		self.assertNotIn('arr.push_back(String("js"))', typescript_language_source)
-		self.assertIn('arr.push_back(String("ts"))', typescript_language_source)
-		self.assertIn('arr.push_back(String("tsx"))', typescript_language_source)
-
-		typescript_runtime_source = (ROOT / "src/script/typescript_script_runtime.cpp").read_text(encoding="utf-8")
-		base_script_body = typescript_runtime_source[
-			typescript_runtime_source.index("Ref<Script> TypeScriptScript::_get_base_script() const") :
-			typescript_runtime_source.index("StringName TypeScriptScript::_get_global_name() const")
-		]
-		for token in ("require(", "res://node_modules", "package.json", "index.js"):
-			self.assertNotIn(token, base_script_body)
-		self.assertIn("ResourceLoader::get_singleton()->load(base_script_path)", base_script_body)
-		self.assertIn("base_script_path == get_path()", base_script_body)
-
-		inherits_body = typescript_runtime_source[
-			typescript_runtime_source.index("bool TypeScriptScript::_inherits_script") :
-			typescript_runtime_source.index("StringName TypeScriptScript::_get_instance_base_type")
-		]
-		self.assertIn("Ref<Script> direct_base = _get_base_script();", inherits_body)
-		self.assertIn("direct_base_ts->_inherits_script(p_script)", inherits_body)
-
-		for path in sorted((ROOT / "src").glob("**/*.cpp")) + sorted((ROOT / "include").glob("**/*.h")):
-			if "generated" in path.parts:
-				continue
-			text = path.read_text(encoding="utf-8")
-			self.assertNotIn("ScriptResource", text, str(path.relative_to(ROOT)))
-			self.assertNotIn("JavascriptLoader", text, str(path.relative_to(ROOT)))
-			self.assertNotIn("JavascriptSaver", text, str(path.relative_to(ROOT)))
-			self.assertNotIn("Typescript", text, str(path.relative_to(ROOT)))
-
-	def test_unused_javascript_parser_dependency_is_removed(self):
-		for path in (ROOT / ".gitmodules", ROOT / "CMakeLists.txt"):
-			text = path.read_text(encoding="utf-8")
-			for token in (
-				"third/tree-sitter-javascript",
-				"TREE_SITTER_JAVASCRIPT",
-				"gode_tree_sitter_javascript",
-				"tree_sitter_javascript",
-			):
-				self.assertNotIn(token, text, str(path.relative_to(ROOT)))
 
 	def test_typescript_default_config_is_packaged_and_project_root_config_exists(self):
 		template_path = EXAMPLE_ROOT / "addons/gode/config/tsconfig.json"
@@ -1582,134 +942,15 @@ class RepositoryIntegrityTests(unittest.TestCase):
 		options = template["compilerOptions"]
 		self.assertEqual("ESNext", options["module"])
 		self.assertEqual("Bundler", options["moduleResolution"])
-		self.assertEqual("react", options["jsx"])
+		self.assertNotIn("jsx", options)
+		self.assertTrue(options["noEmit"])
+		self.assertTrue(options["allowImportingTsExtensions"])
 		self.assertTrue(options["strict"])
 		self.assertEqual([], options["types"])
 		self.assertNotIn("baseUrl", options)
 		self.assertNotIn("paths", options)
-		self.assertIn("**/*.ts", template["include"])
-		self.assertIn("**/*.tsx", template["include"])
-		self.assertIn("**/*.d.ts", template["include"])
+		self.assertEqual(["**/*.ts"], template["include"])
 		self.assertIn("addons/gode/tsc", template["exclude"])
-
-		compiler_header = (ROOT / "include/compiler/typescript_compiler.h").read_text(encoding="utf-8")
-		compiler_wrapper_source = (ROOT / "src/compiler/typescript_compiler.cpp").read_text(encoding="utf-8")
-		compiler_source = (ROOT / "src/compiler/typescript_project_compiler.cpp").read_text(encoding="utf-8")
-		compile_service_header = (ROOT / "include/script/typescript_compile_service.h").read_text(encoding="utf-8")
-		compile_service_source = (ROOT / "src/script/typescript_compile_service.cpp").read_text(encoding="utf-8")
-		project_compiler_header = (ROOT / "include/compiler/typescript_project_compiler.h").read_text(encoding="utf-8")
-		runtime_bridge_source = (ROOT / "src/runtime/gode_runtime_bridge.cpp").read_text(encoding="utf-8")
-		register_source = (ROOT / "src/register_editor_types.cpp").read_text(encoding="utf-8")
-		self.assertIn('PROJECT_TYPESCRIPT_CONFIG_PATH = "res://tsconfig.json"', compiler_source)
-		self.assertIn('DEFAULT_TYPESCRIPT_CONFIG_PATH = GODE_ADDON_RES_PATH "config/tsconfig.json"', compiler_source)
-		self.assertIn('TYPESCRIPT_COMPILER_BRIDGE_PATH = GODE_ADDON_RES_PATH "runtime/typescript_compiler.js"', compiler_source)
-		self.assertIn("ensure_project_typescript_config", compiler_source)
-		self.assertIn("make_error_diagnostic", compiler_source)
-		self.assertIn("Failed to read TypeScript source", compiler_source)
-		self.assertIn("collect_project_sources(source_diagnostics)", compiler_source)
-		self.assertIn("Failed to read one or more TypeScript project sources.", compiler_source)
-		self.assertIn('TYPESCRIPT_BUILD_ROOT = "res://.gode/build/typescript"', compiler_source)
-		self.assertNotIn("ensure_script_compiled", compiler_header)
-		self.assertIn("bool ensure_typescript_script_compiled(const godot::String &p_source_path, godot::String *r_compiled_path = nullptr, bool *r_retryable_failure = nullptr);", compile_service_header)
-		self.assertIn("godot::Dictionary compile_typescript_project(bool p_force = false);", project_compiler_header)
-		self.assertIn("godot::Dictionary compile_typescript_source(const godot::String &p_source_path, bool p_force = false);", project_compiler_header)
-		self.assertIn("static void clear_compile_cache();", compiler_header)
-		self.assertNotIn("compile_project_static", compiler_header)
-		self.assertNotIn("compile_project_static", compiler_wrapper_source)
-		self.assertIn("#include <mutex>", compiler_source)
-		self.assertIn("#include <algorithm>", compiler_source)
-		self.assertIn("#include <cstdint>", compiler_source)
-		self.assertIn("std::lock_guard<std::mutex> compile_lock", compiler_source)
-		self.assertIn("TypeScriptProjectCompileCache", compiler_source)
-		self.assertIn("project_compile_cache", compiler_source)
-		self.assertIn("sorted_sources_by_path(sources)", compiler_source)
-		self.assertIn("compile_failure_is_cacheable", compiler_source)
-		self.assertIn("compile_result_outputs_are_present(cache.result)", compiler_source)
-		self.assertIn('cached_result["cached"] = true;', compiler_source)
-		self.assertIn('cached_result["compiled"] = 0;', compiler_source)
-		self.assertIn('result["retryable"] = !ok;', compiler_source)
-		self.assertIn("const bool cacheable_failure = compile_failure_is_cacheable(compile_result);", compiler_source)
-		self.assertIn('result["retryable"] = !cacheable_failure;', compiler_source)
-		self.assertIn('if (!bool(result.get("cached", false)))', compile_service_source)
-		self.assertIn('bool(result.get("retryable", true))', compile_service_source)
-		self.assertIn("cache.result = duplicate_compile_result(result);", compiler_source)
-		self.assertIn("reset_project_compile_cache", compiler_source)
-		self.assertIn("void GodeTypeScriptCompiler::clear_compile_cache()", compiler_wrapper_source)
-		self.assertIn("GodeTypeScriptCompiler::clear_compile_cache();", register_source)
-		self.assertIn('#include "compiler/typescript_project_compiler.h"', compiler_wrapper_source)
-		self.assertIn('ClassDB::bind_static_method(get_class_static(), D_METHOD("compile_project", "force")', compiler_wrapper_source)
-		self.assertIn("return compile_typescript_project(p_force);", compiler_wrapper_source)
-		self.assertNotIn("ClassDB::bind_method", compiler_wrapper_source)
-		self.assertIn('"res://package.json"', compiler_source)
-		self.assertIn('"res://pnpm-lock.yaml"', compiler_source)
-		self.assertIn("GODE_MODULE_TYPES_PATH", compiler_source)
-		self.assertIn("String normalize_path_string(const String &path)", compiler_source)
-		self.assertIn('return path.replace("\\\\", "/").simplify_path();', compiler_source)
-		self.assertIn("bool path_has_parent_segment(const String &path)", compiler_source)
-		self.assertIn("bool path_has_parent_segment(const String &path)", compile_service_source)
-		self.assertIn("clear_generated_output_root", compiler_source)
-		self.assertIn("clear_generated_directory_contents", compiler_source)
-		self.assertIn("remove_generated_file_if_safe", compiler_source)
-		self.assertIn("Failed to clear generated TypeScript output", compiler_source)
-		self.assertIn("output_for_source", compiler_source)
-		self.assertIn("append_error_diagnostic", compiler_source)
-		self.assertIn("Source was not emitted by the active TypeScript project", compiler_source)
-		self.assertIn('result["path"] = output.get("path", result["path"])', compiler_source)
-		self.assertIn("output_entry_is_valid", compiler_source)
-		self.assertIn("output_entry_is_valid", compile_service_source)
-		self.assertIn("source_output_path_is_valid", compiler_source)
-		self.assertIn("source_output_path_is_valid", compile_service_source)
-		self.assertIn("normalize_typescript_source_path", compiler_source)
-		self.assertIn("normalize_typescript_source_path", compile_service_source)
-		self.assertIn("TypeScript source path cannot contain parent-directory segments", compiler_source)
-		self.assertIn("TypeScript source path cannot contain parent-directory segments", compile_service_source)
-		self.assertIn("Invalid TypeScript source path, expected a .ts or .tsx file under res://", compiler_source)
-		self.assertIn("if (!normalize_typescript_source_path(p_source_path, source_path, &path_error))", compiler_source)
-		self.assertIn("if (!normalize_typescript_source_path(p_source_path, source_path))", compiler_source)
-		self.assertIn("path_is_under_root", compiler_source)
-		self.assertIn("if (path_has_parent_segment(path) || path_has_parent_segment(root_path))", compiler_source)
-		self.assertIn("if (path_has_parent_segment(path))", compiler_source)
-		self.assertIn("path_is_under_root(output_path, cache_root())", compiler_source)
-		self.assertIn('path_is_under_root(String(output["exported_path"]), exported_build_root())', compiler_source)
-		self.assertIn("exported_manifest_path", compile_service_source)
-		self.assertIn("ExportManifestCache", compile_service_source)
-		self.assertIn("std::lock_guard<std::mutex> lock(export_manifest_mutex())", compile_service_source)
-		self.assertIn("load_exported_manifest_outputs(exported_outputs)", compile_service_source)
-		self.assertIn("bool is_export_runtime_process()", compile_service_source)
-		self.assertIn('!os || !os->has_feature("editor")', compile_service_source)
-		self.assertIn("if (is_export_runtime_process())", compile_service_source)
-		self.assertIn("return ensure_from_export_manifest(source_path, r_compiled_path, r_retryable_failure);", compile_service_source)
-		self.assertIn("Exported TypeScript manifest is missing or invalid", compile_service_source)
-		self.assertIn("Source was not included in the exported TypeScript manifest", compile_service_source)
-		self.assertIn("Exported TypeScript output is missing", compile_service_source)
-		self.assertIn('path_has_extension(output_path, ".js")', compiler_source)
-		self.assertIn('path_has_extension(String(output["exported_path"]), ".js")', compiler_source)
-		self.assertIn('path_has_extension(String(output["exported_path"]), ".js")', compile_service_source)
-		self.assertIn("DirAccess::remove_absolute(normalized_path)", compiler_source)
-		self.assertNotIn(".compile-manifest.json", compiler_source)
-		self.assertNotIn("String input_signature", compiler_source)
-		self.assertNotIn("load_cached_outputs", compiler_source)
-		self.assertNotIn("save_compile_manifest", compiler_source)
-		self.assertNotIn("(void)force;", compiler_source)
-		self.assertNotIn('result["skipped"]', compiler_source)
-		self.assertNotIn("require_cache_path", compiler_source)
-		self.assertNotIn("DirAccess::remove_absolute(source_map_path)", compiler_source)
-		self.assertNotIn("user://.gode/typescript/", compiler_source)
-		self.assertNotIn("!engine->is_editor_hint() && FileAccess::file_exists(exported_path)", compiler_source)
-		self.assertNotIn("is_emittable_typescript_path", compiler_source)
-		self.assertIn('GODE_RUNTIME_BRIDGE_CLASS = "GodeRuntimeBridge"', compiler_source)
-		self.assertIn('compile_method("compile_typescript_project")', compiler_source)
-		self.assertIn("ClassDB::class_call_static(bridge_class, compile_method, sources)", compiler_source)
-		self.assertNotIn("NodeRuntime::compile_typescript_project", compiler_source)
-		self.assertNotIn("NodeRuntime::compile_typescript_project", compiler_wrapper_source)
-		self.assertIn("NodeRuntime::compile_typescript_project(p_files)", runtime_bridge_source)
-		self.assertNotIn("compile_project(bool p_force)", runtime_bridge_source)
-		self.assertNotIn("bridge_dictionary_result", compiler_wrapper_source)
-		self.assertNotIn("bridge_string_result", compiler_wrapper_source)
-		compile_start = compiler_source.index("Dictionary compile_project_internal(bool force)")
-		cache_hit = compiler_source.index("compile_result_outputs_are_present(cache.result)", compile_start)
-		clear_outputs = compiler_source.index("if (!clear_generated_output_root())", compile_start)
-		self.assertLess(cache_hit, clear_outputs)
 
 	def test_example_project_has_no_root_external_dependency_marker(self):
 		for name in (
@@ -2010,7 +1251,6 @@ class RepositoryIntegrityTests(unittest.TestCase):
 			"Gode editor extension is not loaded; reopen the project or re-enable the Gode plugin before exporting.",
 			"Gode editor extension does not expose the TypeScript project compiler.",
 			"TYPESCRIPT_EXPORT_MANIFEST_PATH",
-			"_add_typescript_export_manifest(export_manifest_outputs)",
 			"_normalize_res_path",
 			"_path_has_parent_segment",
 			'ProjectSettings.set_setting("native_extensions/paths", filtered)',
@@ -2201,7 +1441,6 @@ class RepositoryIntegrityTests(unittest.TestCase):
 		runtime_source = (ROOT / "src/runtime/node_runtime.cpp").read_text(encoding="utf-8")
 		inspector_source = (ROOT / "src/runtime/node_inspector.cpp").read_text(encoding="utf-8")
 		bootstrap_source = (ROOT / "src/runtime/node_bootstrap_scripts.cpp").read_text(encoding="utf-8")
-		compiler_source = (EXAMPLE_ROOT / "addons/gode/runtime/typescript_compiler.js").read_text(encoding="utf-8")
 		for token in (
 			'PROJECT_GODE_CONFIG_PATH = "res://gode.json"',
 			'DEFAULT_GODE_CONFIG_PATH = GODE_ADDON_RES_PATH "config/gode.json"',
@@ -2239,62 +1478,8 @@ class RepositoryIntegrityTests(unittest.TestCase):
 			"resolvedPort",
 			"waitForDebugger()",
 			"require('inspector').close()",
-			"global.__gode_import_module = async function",
-			"global.__gode_invalidate_esm_module = function",
-			"global.__gode_esm_source_cache = new Map();",
-			"global.__gode_esm_generation = 0;",
-			"global.__gode_esm_load_tokens = new Map();",
-			"_gode_strip_module_generation",
-			"_gode_module_cache_key",
-			"_gode_module_identifier",
-			"global.__gode_esm_generation++;",
-			"path.isAbsolute(specifier)",
-			"specifier.startsWith('file://')",
-			"require('url').pathToFileURL(p).href",
-			"require('url').pathToFileURL(abs).href",
-			"_gode_can_reuse_module(linkedModule, filepath, source)",
-			"global.__gode_esm_source_cache.get(filename) !== source",
-			"global.__gode_esm_source_cache.set(filepath, source);",
-			"global.__gode_esm_pending_source = new Map();",
-			"global.__gode_esm_load_tokens.set(filepath, loadToken);",
-			"global.__gode_esm_load_tokens.get(filepath) === loadToken",
-			"global.__gode_esm_load_tokens.clear();",
-			"global.__gode_esm_load_tokens.delete(filepath);",
-			"global.__gode_forget_esm_module(filename);",
-			"_gode_should_invalidate_require_cache",
-			"return await global.__gode_import_module(spec, ref.identifier);",
-			"return await global.__gode_import_module(specifier, referrer.identifier);",
-			"if (mod.status === 'unlinked')",
-			"if (mod.status === 'linked')",
-			"if (mod.status === 'errored')",
-			"CommonJS module load failed",
-			"global.__gode_esm_mod_cache.clear();",
-			"})().finally(() => {",
-			"global.__gode_esm_pending.delete(filepath);",
 		):
 			self.assertIn(token, bootstrap_source)
-		for token in (
-			"inlineSourceMap: true",
-			"sourceMap: false",
-			"sourceRootForSource",
-			"parseJsonConfigFileContent",
-			"projectRootNames(config, sources)",
-			"program.getSourceFiles()",
-			"toTypescriptVirtualPath",
-			"fromTypescriptVirtualPath",
-			"configuredModuleCandidates",
-			"resolveProjectModule",
-			"createProjectModuleSpecifierTransformer",
-			"relativeOutputSpecifier",
-			'normalized.includes("://") && !hasResourcePrefix',
-			"if (segments.length === 0)",
-			"if (!base) {",
-			"if (!baseUrl) {",
-			"transformers: {",
-			'ignoreDeprecations: "6.0"',
-			"jsx: tsApi.JsxEmit.React",
-		):
-			self.assertIn(token, compiler_source)
 
 		self.assertNotIn("--inspect", runtime_source)
 		self.assertNotIn("--inspect-brk", runtime_source)

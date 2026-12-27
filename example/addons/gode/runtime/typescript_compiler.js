@@ -2,797 +2,417 @@
 
 (function() {
 	const fs = require("fs");
+	const { isBuiltin } = require("module");
 	const path = require("path");
+	const GODOT_TYPES = "/addons/gode/types/godot.d.ts";
+	const GLOBAL_TYPES = "/addons/gode/types/globals.d.ts";
+	const LIB_DIRECTORY = "/addons/gode/tsc/lib";
 
 	let ts = null;
 
 	function getTypescript() {
-		if (ts) {
-			return ts;
+		if (!ts) {
+			ts = require("res://addons/gode/tsc/lib/typescript.js");
 		}
-		ts = require("res://addons/gode/tsc/lib/typescript.js");
 		return ts;
 	}
 
-	function normalizePath(filePath) {
-		const normalized = String(filePath || "").replace(/\\/g, "/");
-		return normalized.startsWith("res://") ? normalizeResourcePath(normalized) : normalized;
+	// TypeScript treats the first component of res:// as a URL authority. Its
+	// filesystem instead has one logical root, shared by discovery and compilation.
+	// Never pass a logical /path to Node's filesystem as a machine path.
+	function projectPath(fileName, base = "/") {
+		let name = fileName.replace(/\\/g, "/");
+		if (name.startsWith("res://")) {
+			name = "/" + name.slice("res://".length);
+		}
+		if (name.startsWith("//") || /^[a-z][\w+.-]*:/i.test(name)) return "";
+		// Normalize without a leading slash so extra ".." segments remain visible.
+		const relative = (name.startsWith("/") ? path.posix.normalize(name.slice(1)) :
+			path.posix.join(base.slice(1), name)).replace(/\/$/, "");
+		if (relative === ".." || relative.startsWith("../")) return "";
+		return relative === "." ? "/" : "/" + relative;
 	}
 
-	function isRelativeModuleName(moduleName) {
-		return moduleName.startsWith("./") || moduleName.startsWith("../");
+	function resourcePath(fileName) {
+		return "res://" + fileName.slice(1);
 	}
 
-	function isBarePackageModuleName(moduleName) {
-		return typeof moduleName === "string" &&
-			moduleName.length > 0 &&
-			!isRelativeModuleName(moduleName) &&
-			!moduleName.startsWith("/") &&
-			!moduleName.startsWith("#") &&
-			!moduleName.startsWith("res://") &&
-			!moduleName.startsWith("user://") &&
-			!moduleName.includes("://");
+	// TypeScript probes JSX files even when the project has no JSX setting.
+	// Keep discovery, references and module resolution on the same file set.
+	function supportedInput(name) {
+		return !/\.[jt]sx$/i.test(name);
 	}
 
-	function resourceDirname(filePath) {
-		const normalized = normalizePath(filePath);
-		for (const prefix of ["res://", "user://"]) {
-			if (normalized === prefix) {
-				return "";
-			}
-			if (normalized.startsWith(prefix)) {
-				const body = normalized.slice(prefix.length).replace(/\/+$/g, "");
-				const slash = body.lastIndexOf("/");
-				return slash >= 0 ? `${prefix}${body.slice(0, slash)}` : prefix;
-			}
-		}
-		const slash = normalized.lastIndexOf("/");
-		return slash >= 0 ? normalized.slice(0, slash) : "";
+	function isProjectScript(file) {
+		return !file.isDeclarationFile && file.fileName.startsWith("/") &&
+			/\.ts$/i.test(file.fileName) && !file.fileName.includes("/node_modules/");
 	}
 
-	function normalizeResourcePath(filePath) {
-		const normalized = String(filePath || "").replace(/\\/g, "/");
-		const hasResourcePrefix = normalized.startsWith("res://");
-		if (normalized.includes("://") && !hasResourcePrefix) {
-			return "";
-		}
-		const prefix = hasResourcePrefix ? "res://" : "";
-		const body = hasResourcePrefix ? normalized.slice("res://".length) : normalized;
-		const segments = [];
-		for (const part of body.split("/")) {
-			if (!part || part === ".") {
-				continue;
-			}
-			if (part === "..") {
-				if (segments.length === 0) {
-					return "";
-				}
-				segments.pop();
-				continue;
-			}
-			segments.push(part);
-		}
-		return prefix + segments.join("/");
+	function emptyEntries() {
+		return { files: [], directories: [] };
 	}
 
-	function sourceModuleBasePath(moduleName, containingFile) {
-		if (moduleName.startsWith("res://")) {
-			return normalizeResourcePath(moduleName);
-		}
-		if (!isRelativeModuleName(moduleName)) {
-			return "";
-		}
-		return normalizeResourcePath(`${resourceDirname(containingFile)}/${moduleName}`);
-	}
-
-	function pushUnique(array, value) {
-		if (!array.includes(value)) {
-			array.push(value);
-		}
-	}
-
-	function sourceModuleCandidates(moduleName, containingFile) {
-		const base = sourceModuleBasePath(moduleName, containingFile);
-		if (!base) {
-			return [];
-		}
-		return sourcePathCandidatesForBase(base);
-	}
-
-	function sourcePathCandidatesForBase(base) {
-		if (!base) {
-			return [];
-		}
-		const candidates = [];
-		const lower = base.toLowerCase();
-		const runtimeExtensions = [".js", ".jsx", ".mjs", ".cjs"];
-		for (const extension of runtimeExtensions) {
-			if (lower.endsWith(extension)) {
-				const stem = base.slice(0, -extension.length);
-				if (extension === ".jsx") {
-					pushUnique(candidates, `${stem}.tsx`);
-					pushUnique(candidates, `${stem}.ts`);
-				} else {
-					pushUnique(candidates, `${stem}.ts`);
-					pushUnique(candidates, `${stem}.tsx`);
-				}
-				pushUnique(candidates, `${stem}.d.ts`);
-				pushUnique(candidates, base);
-				return candidates;
-			}
-		}
-
-		if (lower.endsWith(".ts") || lower.endsWith(".tsx") || lower.endsWith(".d.ts")) {
-			pushUnique(candidates, base);
-			return candidates;
-		}
-
-		pushUnique(candidates, `${base}.ts`);
-		pushUnique(candidates, `${base}.tsx`);
-		pushUnique(candidates, `${base}.d.ts`);
-		pushUnique(candidates, `${base}/index.ts`);
-		pushUnique(candidates, `${base}/index.tsx`);
-		pushUnique(candidates, `${base}/index.d.ts`);
-		return candidates;
-	}
-
-	function configPathBase(pathValue) {
-		const normalized = normalizePath(pathValue);
-		if (!normalized || normalized === ".") {
-			return "res://";
-		}
-		if (normalized.startsWith("res://")) {
-			return normalizeResourcePath(normalized);
-		}
-		return normalizeResourcePath(`res://${normalized}`);
-	}
-
-	function patternPrefixLength(pattern) {
-		const star = pattern.indexOf("*");
-		return star === -1 ? pattern.length : star;
-	}
-
-	function matchPathPattern(pattern, moduleName) {
-		const star = pattern.indexOf("*");
-		if (star === -1) {
-			return pattern === moduleName ? "" : null;
-		}
-		const prefix = pattern.slice(0, star);
-		const suffix = pattern.slice(star + 1);
-		if (!moduleName.startsWith(prefix) || !moduleName.endsWith(suffix)) {
-			return null;
-		}
-		return moduleName.slice(prefix.length, moduleName.length - suffix.length);
-	}
-
-	function configuredModuleCandidates(moduleName, config) {
-		const rawOptions = config.options || config.rawCompilerOptions || {};
-		const candidates = [];
-		const baseUrl = typeof rawOptions.baseUrl === "string" && rawOptions.baseUrl
-			? configPathBase(rawOptions.baseUrl)
-			: configPathBase(rawOptions.pathsBasePath || "res://");
-		if (!baseUrl) {
-			return candidates;
-		}
-		const paths = rawOptions.paths && typeof rawOptions.paths === "object" ? rawOptions.paths : {};
-		const patterns = Object.keys(paths).sort((left, right) => patternPrefixLength(right) - patternPrefixLength(left));
-
-		for (const pattern of patterns) {
-			const matched = matchPathPattern(pattern, moduleName);
-			if (matched === null) {
-				continue;
-			}
-			const targets = Array.isArray(paths[pattern]) ? paths[pattern] : [];
-			for (const target of targets) {
-				const targetText = String(target);
-				const mapped = targetText.includes("*") ? targetText.replace("*", matched) : targetText;
-				const mappedBase = normalizeResourcePath(`${baseUrl}/${mapped}`);
-				for (const candidate of sourcePathCandidatesForBase(mappedBase)) {
-					pushUnique(candidates, candidate);
-				}
-			}
-		}
-
-		if (typeof rawOptions.baseUrl === "string" && rawOptions.baseUrl) {
-			for (const candidate of sourcePathCandidatesForBase(normalizeResourcePath(`${baseUrl}/${moduleName}`))) {
-				pushUnique(candidates, candidate);
-			}
-		}
-		return candidates;
-	}
-
-	function resolveProjectModule(tsApi, baseHost, moduleName, containingFile, config) {
-		const sourceCandidates = isRelativeModuleName(moduleName) || moduleName.startsWith("res://")
-			? sourceModuleCandidates(moduleName, containingFile)
-			: configuredModuleCandidates(moduleName, config);
-		for (const candidate of sourceCandidates) {
-			if (!baseHost.fileExists(candidate)) {
-				continue;
-			}
-			return {
-				resolvedFileName: candidate,
-				extension: sourceFileExtension(tsApi, candidate),
-				isExternalLibraryImport: candidate.includes("/node_modules/")
-			};
-		}
-		return undefined;
-	}
-
-	function packageSpecifierParts(moduleName) {
-		const parts = String(moduleName || "").split("/");
-		if (parts[0] && parts[0].startsWith("@")) {
-			if (parts.length < 2 || !parts[1]) {
-				return null;
-			}
-			const packageName = `${parts[0]}/${parts[1]}`;
-			const subpathParts = parts.slice(2);
-			return {
-				packageName,
-				subpath: subpathParts.length > 0 ? `./${subpathParts.join("/")}` : "."
-			};
-		}
-		if (!parts[0]) {
-			return null;
-		}
-		const subpathParts = parts.slice(1);
-		return {
-			packageName: parts[0],
-			subpath: subpathParts.length > 0 ? `./${subpathParts.join("/")}` : "."
-		};
-	}
-
-	function nodeModuleSearchDirectories(containingFile) {
-		const directories = [];
-		let dir = resourceDirname(containingFile);
-		while (dir && !directories.includes(dir)) {
-			directories.push(`${dir}${dir.endsWith("/") ? "" : "/"}node_modules`);
-			if (dir === "res://" || dir === "user://") {
-				break;
-			}
-			const parent = resourceDirname(dir);
-			if (!parent || parent === dir) {
-				break;
-			}
-			dir = parent;
-		}
-		if (!directories.includes("res://node_modules")) {
-			directories.push("res://node_modules");
-		}
-		return directories;
-	}
-
-	function readPackageJson(baseHost, packageDir) {
-		const packageJsonPath = `${packageDir}/package.json`;
-		if (!baseHost.fileExists(packageJsonPath)) {
-			return null;
-		}
-		try {
-			return JSON.parse(baseHost.readFile(packageJsonPath) || "{}");
-		} catch (_) {
-			return null;
-		}
-	}
-
-	function packageExportTarget(exportsValue, subpath) {
-		if (exportsValue === undefined || exportsValue === null) {
-			return "";
-		}
-		if (typeof exportsValue === "string") {
-			return subpath === "." ? exportsValue : "";
-		}
-		if (Array.isArray(exportsValue)) {
-			for (const entry of exportsValue) {
-				const target = packageExportTarget(entry, subpath);
-				if (target) {
-					return target;
-				}
-			}
-			return "";
-		}
-		if (typeof exportsValue !== "object") {
-			return "";
-		}
-		const keys = Object.keys(exportsValue);
-		const hasSubpathKeys = keys.some((key) => key === "." || key.startsWith("./"));
-		if (hasSubpathKeys) {
-			if (Object.prototype.hasOwnProperty.call(exportsValue, subpath)) {
-				return packageExportTarget(exportsValue[subpath], ".");
-			}
-			for (const key of keys) {
-				const starIndex = key.indexOf("*");
-				if (starIndex < 0) {
-					continue;
-				}
-				const prefix = key.slice(0, starIndex);
-				const suffix = key.slice(starIndex + 1);
-				if (!subpath.startsWith(prefix) || !subpath.endsWith(suffix)) {
-					continue;
-				}
-				const replacement = subpath.slice(prefix.length, subpath.length - suffix.length);
-				const target = packageExportTarget(exportsValue[key], ".");
-				if (target) {
-					return target.includes("*") ? target.split("*").join(replacement) : target;
-				}
-			}
-			return "";
-		}
-		for (const condition of ["types", "import", "node", "default"]) {
-			if (Object.prototype.hasOwnProperty.call(exportsValue, condition)) {
-				const target = packageExportTarget(exportsValue[condition], ".");
-				if (target) {
-					return target;
-				}
-			}
-		}
-		return "";
-	}
-
-	function packageTargetCandidates(packageDir, target, requireDotSlash = true) {
-		if (typeof target !== "string" || !target) {
-			return [];
-		}
-		let relativeTarget = "";
-		if (target.startsWith("./")) {
-			relativeTarget = target.slice(2);
-		} else if (!requireDotSlash && !target.startsWith("../") && !target.startsWith("/") && !target.includes("://")) {
-			relativeTarget = target;
-		} else {
-			return [];
-		}
-		const normalizedTarget = normalizeResourcePath(`${packageDir}/${relativeTarget}`);
-		if (!normalizedTarget) {
-			return [];
-		}
-		if (normalizedTarget !== packageDir && !normalizedTarget.startsWith(`${packageDir}/`)) {
-			return [];
-		}
-		const candidates = [];
-		const lower = normalizedTarget.toLowerCase();
-		if (lower.endsWith(".d.ts") || lower.endsWith(".d.mts") || lower.endsWith(".d.cts")) {
-			pushUnique(candidates, normalizedTarget);
-			return candidates;
-		}
-		for (const extension of [".js", ".mjs", ".cjs", ".jsx"]) {
-			if (lower.endsWith(extension)) {
-				const stem = normalizedTarget.slice(0, -extension.length);
-				if (extension === ".mjs") {
-					pushUnique(candidates, `${stem}.d.mts`);
-				} else if (extension === ".cjs") {
-					pushUnique(candidates, `${stem}.d.cts`);
-				}
-				pushUnique(candidates, `${stem}.d.ts`);
-				pushUnique(candidates, normalizedTarget);
-				return candidates;
-			}
-		}
-		return sourcePathCandidatesForBase(normalizedTarget);
-	}
-
-	function packageFallbackCandidates(packageDir, pkg, subpath) {
-		if (subpath === ".") {
-			const candidates = [];
-			for (const field of ["types", "typings", "module", "main"]) {
-				for (const candidate of packageTargetCandidates(packageDir, pkg && pkg[field], false)) {
-					pushUnique(candidates, candidate);
-				}
-			}
-			for (const candidate of sourcePathCandidatesForBase(`${packageDir}/index`)) {
-				pushUnique(candidates, candidate);
-			}
-			return candidates;
-		}
-		return sourcePathCandidatesForBase(normalizeResourcePath(`${packageDir}/${subpath.slice(2)}`));
-	}
-
-	function resolvePackageModule(tsApi, baseHost, moduleName, containingFile) {
-		if (!isBarePackageModuleName(moduleName)) {
-			return undefined;
-		}
-		const parts = packageSpecifierParts(moduleName);
-		if (!parts) {
-			return undefined;
-		}
-		for (const nodeModulesDir of nodeModuleSearchDirectories(containingFile)) {
-			const packageDir = normalizeResourcePath(`${nodeModulesDir}/${parts.packageName}`);
-			if (!packageDir || !baseHost.directoryExists(packageDir)) {
-				continue;
-			}
-			const pkg = readPackageJson(baseHost, packageDir) || {};
-			const candidates = [];
-			if (pkg.exports !== undefined) {
-				for (const candidate of packageTargetCandidates(packageDir, packageExportTarget(pkg.exports, parts.subpath))) {
-					pushUnique(candidates, candidate);
-				}
-				if (parts.subpath === ".") {
-					for (const field of ["types", "typings"]) {
-						for (const candidate of packageTargetCandidates(packageDir, pkg && pkg[field], false)) {
-							pushUnique(candidates, candidate);
-						}
-					}
-				}
-			} else {
-				for (const candidate of packageFallbackCandidates(packageDir, pkg, parts.subpath)) {
-					pushUnique(candidates, candidate);
-				}
-			}
-			for (const candidate of candidates) {
-				if (!baseHost.fileExists(candidate)) {
-					continue;
-				}
-				return {
-					resolvedFileName: candidate,
-					extension: sourceFileExtension(tsApi, candidate),
-					isExternalLibraryImport: true
-				};
-			}
-		}
-		return undefined;
-	}
-
-	function sourceFileExtension(tsApi, filePath) {
-		const lower = normalizePath(filePath).toLowerCase();
-		if (lower.endsWith(".d.ts")) {
-			return tsApi.Extension.Dts;
-		}
-		if (lower.endsWith(".d.mts")) {
-			return tsApi.Extension.Dmts || tsApi.Extension.Dts;
-		}
-		if (lower.endsWith(".d.cts")) {
-			return tsApi.Extension.Dcts || tsApi.Extension.Dts;
-		}
-		if (lower.endsWith(".tsx")) {
-			return tsApi.Extension.Tsx;
-		}
-		if (lower.endsWith(".ts")) {
-			return tsApi.Extension.Ts;
-		}
-		if (lower.endsWith(".jsx")) {
-			return tsApi.Extension.Jsx;
-		}
-		return tsApi.Extension.Js;
-	}
-
-	function parentDirs(filePath) {
-		const dirs = [];
-		let dir = resourceDirname(filePath);
-		while (dir && !dirs.includes(dir)) {
-			dirs.push(dir);
-			if (dir === "res://" || dir === "user://") {
-				break;
-			}
-			const parent = resourceDirname(dir);
-			if (parent === dir) {
-				break;
-			}
-			dir = parent;
-		}
-		return dirs;
-	}
-
-	function createSourceContext(sources, projectRoot = "", directoryEntries = null) {
-		const sourceMap = new Map();
-		const directories = new Set(["res://"]);
-
+	function indexSources(sources) {
+		const files = new Map();
+		const directories = new Map([["/", emptyEntries()]]);
 		for (const source of sources) {
-			const filePath = normalizePath(source.path);
-			sourceMap.set(filePath, String(source.source || ""));
-			for (const dir of parentDirs(filePath)) {
-				directories.add(dir);
+			const name = projectPath(source.path);
+			if (!name) {
+				throw new Error("Expected a project resource path: " + source.path);
+			}
+			if (!files.has(name)) {
+				const parent = path.posix.dirname(name);
+				let directory = parent;
+				while (!directories.has(directory)) {
+					directories.set(directory, emptyEntries());
+					directory = path.posix.dirname(directory);
+				}
+				directories.get(parent).files.push(path.posix.basename(name));
+			}
+			files.set(name, String(source.source || ""));
+		}
+		for (const [directory, entries] of directories) {
+			if (directory !== "/") {
+				directories.get(path.posix.dirname(directory)).directories.push(path.posix.basename(directory));
+			}
+			entries.files.sort();
+		}
+		return { files, directories };
+	}
+
+	const skippedDirectories = ["/.godot", "/.gode", "/node_modules", "/addons/gode/tsc", "/addons/gode/types"];
+
+	function projectDirectoryEntries(directory, readEntries) {
+		// Only automatic discovery observes the markers. Imports can still load
+		// files explicitly, including declarations outside the discovered roots.
+		if (directory !== "/") {
+			if (skippedDirectories.some(dir => directory === dir || directory.startsWith(dir + "/"))) {
+				return emptyEntries();
+			}
+			for (const marker of [".gdignore", "project.godot"]) {
+				const file = resourcePath(directory) + "/" + marker;
+				if (fs.existsSync(file) && fs.statSync(file).isFile()) {
+					return emptyEntries();
+				}
 			}
 		}
+		return readEntries(resourcePath(directory));
+	}
 
+	function createProjectFileSystem(tsApi, sources, projectRoot, readEntries) {
+		const { files, directories } = indexSources(sources);
+		const inputs = new Map();
+		const installedLib = path.dirname(tsApi.getDefaultLibFilePath({})).replace(/\\/g, "/");
+
+		// The compiler's standard library is bundled with the addon. A standalone
+		// Node host may load that same library from its installation directory.
+		function ioPath(name) {
+			if (name.startsWith(LIB_DIRECTORY + "/lib.") && name.endsWith(".d.ts")) {
+				return installedLib + name.slice(LIB_DIRECTORY.length);
+			}
+			return resourcePath(name);
+		}
+
+		function probe(name, directory = false) {
+			const key = (directory ? "directory:" : "file:") + name;
+			let input = inputs.get(key);
+			if (!input) {
+				const file = ioPath(name);
+				const stat = fs.existsSync(file) && fs.statSync(file);
+				const exists = !!stat && (directory ? stat.isDirectory() : stat.isFile());
+				// The native cache also needs failed probes to notice new modules.
+				input = { path: resourcePath(name), exists, directory };
+				inputs.set(key, input);
+			}
+			return input;
+		}
+
+		function fileExists(fileName) {
+			const name = projectPath(fileName);
+			return !!name && supportedInput(name) && (files.has(name) || probe(name).exists);
+		}
+
+		function directoryExists(directoryName) {
+			const directory = projectPath(directoryName);
+			return !!directory && (directories.has(directory) || probe(directory, true).exists);
+		}
+
+		function readFile(fileName) {
+			const name = projectPath(fileName);
+			if (!name || !supportedInput(name)) return undefined;
+			if (files.has(name)) return files.get(name);
+			const input = probe(name);
+			if (!Object.hasOwn(input, "source")) {
+				input.source = input.exists ? fs.readFileSync(ioPath(name), "utf8") : null;
+			}
+			return input.source ?? undefined;
+		}
+
+		function getEntries(fileName) {
+			const directory = projectPath(fileName);
+			if (!directory) return emptyEntries();
+			return readEntries
+				? projectDirectoryEntries(directory, readEntries)
+				: directories.get(directory) || emptyEntries();
+		}
+
+		function readDirectory(directoryName, extensions, excludes, includes, depth) {
+			const directory = projectPath(directoryName);
+			if (!directory) return [];
+			const pattern = p => p.startsWith("res://") ? projectPath(p) : p;
+			return tsApi.matchFiles(directory, extensions?.filter(supportedInput), excludes?.map(pattern), includes?.map(pattern),
+				true, "/", depth, getEntries, fileName => {
+					// Physical identity is needed only to stop recursive directory walks.
+					if (!projectRoot) return fileName;
+					return tsApi.sys.realpath(path.join(projectRoot, fileName.slice(1)));
+				});
+		}
+
+		const host = {
+			fileExists, directoryExists, readFile, readDirectory,
+			getDirectories: directory => getEntries(directory).directories,
+			getCurrentDirectory: () => "/",
+			realpath: projectPath
+		};
+		return { host, files, inputs, directories };
+	}
+
+	function projectError(tsApi, file, messageText, range) {
+		const start = range?.getStart?.(file) ?? range?.pos;
 		return {
-			sourceMap,
-			sourceFiles: Array.from(sourceMap.keys()).sort(),
-			directories,
-			projectRoot,
-			directoryEntries,
-			inputs: new Map()
+			category: tsApi.DiagnosticCategory.Error, code: 0, file, messageText,
+			start, length: range && range.end - start
 		};
 	}
 
-	function normalizeDirectoryPath(directoryName) {
-		let normalized = normalizePath(directoryName);
-		while (normalized.length > "res://".length && normalized.endsWith("/")) {
-			normalized = normalized.slice(0, -1);
+	function readTsConfig(tsApi, host) {
+		const configPath = "/tsconfig.json";
+		if (!host.fileExists(configPath)) {
+			return { options: {}, diagnostics: [] };
 		}
-		return normalized;
-	}
+		const config = tsApi.readConfigFile(configPath, host.readFile);
+		if (config.error) {
+			return { options: {}, diagnostics: [config.error], fileNames: [] };
+		}
 
-	function toTypescriptVirtualPath(filePath) {
-		const normalized = normalizePath(filePath);
-		if (normalized === "res://") {
-			return "/__gode_res__";
-		}
-		if (normalized.startsWith("res://")) {
-			return `/__gode_res__/${normalized.slice("res://".length)}`;
-		}
-		return normalized;
-	}
-
-	function projectDirectoryEntries(context, virtualDirectory) {
-		// Prune automatic discovery; explicit imports still go through the compiler host.
-		const directory = fromTypescriptVirtualPath(virtualDirectory);
-		if (!directory.startsWith("res://")) {
-			return { files: [], directories: [] };
-		}
-		const relative = directory.slice("res://".length);
-		const skipped = [".godot", ".gode", "node_modules", "addons/gode/tsc", "addons/gode/types"];
-		const hasMarker = name => {
-			const marker = `${directory}${directory.endsWith("/") ? "" : "/"}${name}`;
-			return fs.existsSync(marker) && fs.statSync(marker).isFile();
-		};
-		if (relative && (skipped.some(prefix => relative === prefix || relative.startsWith(`${prefix}/`)) ||
-				hasMarker(".gdignore") || hasMarker("project.godot"))) {
-			return { files: [], directories: [] };
-		}
-		return context.directoryEntries(directory);
-	}
-
-	function fromTypescriptVirtualPath(filePath) {
-		const normalized = normalizePath(filePath);
-		if (normalized === "/__gode_res__") {
-			return "res://";
-		}
-		if (normalized.startsWith("/__gode_res__/")) {
-			return `res://${normalized.slice("/__gode_res__/".length)}`;
-		}
-		return normalized;
-	}
-
-	function isUnderDirectory(filePath, directoryName) {
-		const normalizedDirectory = normalizeDirectoryPath(directoryName);
-		if (normalizedDirectory === "res://") {
-			return filePath.startsWith("res://");
-		}
-		return filePath === normalizedDirectory || filePath.startsWith(`${normalizedDirectory}/`);
-	}
-
-	function matchesExtension(filePath, extensions) {
-		if (!Array.isArray(extensions) || extensions.length === 0) {
-			return true;
-		}
-		const lower = filePath.toLowerCase();
-		return extensions.some((extension) => lower.endsWith(String(extension).toLowerCase()));
-	}
-
-	function normalizeTypescriptVirtualDirectoryPath(directoryName) {
-		let normalized = normalizePath(directoryName);
-		while (normalized.length > 1 && normalized.endsWith("/")) {
-			normalized = normalized.slice(0, -1);
-		}
-		return normalized;
-	}
-
-	function fileSystemEntriesForVirtualDirectory(virtualSourceFiles, directoryName) {
-		const directory = normalizeTypescriptVirtualDirectoryPath(directoryName);
-		const prefix = directory === "/__gode_res__" ? "/__gode_res__/" : `${directory}/`;
-		const files = [];
-		const directories = new Set();
-
-		for (const filePath of virtualSourceFiles) {
-			if (!filePath.startsWith(prefix)) {
-				continue;
+		const extendedConfigs = new Map();
+		const parsed = tsApi.parseJsonConfigFileContent({
+			...config.config,
+			compilerOptions: { ignoreDeprecations: "6.0", ...config.config?.compilerOptions }
+		}, { ...host, useCaseSensitiveFileNames: true }, "/", {}, configPath, [], undefined, extendedConfigs);
+		// TS normalizes "../x.ts" to "/x.ts" at a filesystem root. Check the
+		// original entries (including rebased inherited lists) before using them.
+		const errors = [];
+		function checkPath(key, entry, base = "/", fileName = configPath) {
+			if (typeof entry !== "string") return entry;
+			const name = projectPath(entry, base);
+			if (!name) {
+				errors.push(projectError(tsApi, tsApi.readJsonConfigFile(fileName, host.readFile),
+					"The '" + key + "' entry '" + entry + "' must be inside the Godot project (res://)."));
+			} else if (key === "files" && !supportedInput(name)) {
+				errors.push(projectError(tsApi, tsApi.readJsonConfigFile(fileName, host.readFile),
+					"Unsupported script '" + entry + "'. Godot scripts must use .ts files."));
 			}
-			const relative = filePath.slice(prefix.length);
-			if (!relative) {
-				continue;
+			return entry.startsWith("res://") ? name : entry;
+		}
+		const directoryOptions = ["rootDir", "baseUrl", "rootDirs", "typeRoots"];
+		function checkConfig(fileName, raw) {
+			const base = path.posix.dirname(fileName);
+			for (const key of ["extends", ...directoryOptions]) {
+				const value = key === "extends" ? raw.extends : raw.compilerOptions?.[key];
+				for (const entry of Array.isArray(value) ? value : [value]) checkPath(key, entry, base, fileName);
 			}
-			const slash = relative.indexOf("/");
-			if (slash === -1) {
-				files.push(relative);
+		}
+		checkConfig(configPath, parsed.raw);
+		for (const [name, { extendedConfig }] of extendedConfigs) {
+			if (extendedConfig?.raw) checkConfig(name, extendedConfig.raw);
+		}
+		for (const key of ["files", "include"]) {
+			const entries = parsed.raw[key];
+			if (Array.isArray(entries)) entries.forEach(entry => checkPath(key, entry));
+		}
+		const options = parsed.options;
+		const normalizeResource = name => name.startsWith("res://") ? projectPath(name) : name;
+		for (const key of directoryOptions) {
+			const value = options[key];
+			if (Array.isArray(value)) {
+				options[key] = value.map(normalizeResource);
+			} else if (typeof value === "string") {
+				options[key] = normalizeResource(value);
+			}
+		}
+		const base = options.baseUrl || options.pathsBasePath || "/";
+		for (const [key, entries] of Object.entries(options.paths || {})) {
+			if (!Array.isArray(entries) || entries.some(entry => typeof entry !== "string")) {
+				errors.push(projectError(tsApi, tsApi.readJsonConfigFile(configPath, host.readFile),
+					"The 'paths' mapping for '" + key + "' must be an array of strings."));
 			} else {
-				directories.add(relative.slice(0, slash));
+				options.paths[key] = entries.map(entry => checkPath("paths", entry, base));
 			}
 		}
-
+		if (errors.length) {
+			return { options: {}, diagnostics: [...parsed.errors, ...errors], fileNames: [] };
+		}
 		return {
-			files,
-			directories: Array.from(directories)
+			options,
+			diagnostics: parsed.errors,
+			fileNames: Array.from(new Set(parsed.fileNames.map(name => projectPath(name)))).sort()
 		};
 	}
 
-	function readDirectoryWithTypescript(tsApi, context, directoryName, extensions, excludes, includes, depth) {
-		if (tsApi && typeof tsApi.matchFiles === "function") {
-			const virtualSourceFiles = context.sourceFiles.map((filePath) => toTypescriptVirtualPath(filePath)).sort();
-			const virtualDirectory = toTypescriptVirtualPath(normalizeDirectoryPath(directoryName));
-			return tsApi.matchFiles(
-				virtualDirectory,
-				extensions,
-				excludes && excludes.map(toTypescriptVirtualPath),
-				includes && includes.map(toTypescriptVirtualPath),
-				true,
-				toTypescriptVirtualPath("res://"),
-				depth,
-				(directory) => context.projectRoot ? projectDirectoryEntries(context, directory)
-					: fileSystemEntriesForVirtualDirectory(virtualSourceFiles, directory),
-				(filePath) => context.projectRoot
-					? normalizePath(tsApi.sys.realpath(path.join(context.projectRoot,
-						fromTypescriptVirtualPath(filePath).slice("res://".length))))
-					: normalizePath(filePath)
-			).map((filePath) => fromTypescriptVirtualPath(filePath));
-		}
-
-		return context.sourceFiles.filter((filePath) => {
-			return isUnderDirectory(filePath, directoryName) && matchesExtension(filePath, extensions);
-		});
-	}
-
-	function categoryName(tsApi, category) {
-		switch (category) {
-			case tsApi.DiagnosticCategory.Warning:
-				return "warning";
-			case tsApi.DiagnosticCategory.Message:
-				return "message";
-			case tsApi.DiagnosticCategory.Suggestion:
-				return "suggestion";
-			default:
-				return "error";
+	function categoryName(tsApi, diagnostic) {
+		switch (diagnostic.category) {
+			case tsApi.DiagnosticCategory.Warning: return "warning";
+			case tsApi.DiagnosticCategory.Message: return "message";
+			case tsApi.DiagnosticCategory.Suggestion: return "suggestion";
+			default: return "error";
 		}
 	}
 
-	function diagnosticToObject(tsApi, diagnostic) {
+	function diagnosticToObject(tsApi, diagnostic, project) {
 		const file = diagnostic.file;
 		const position = file && typeof diagnostic.start === "number"
 			? file.getLineAndCharacterOfPosition(diagnostic.start)
 			: null;
+		// Only translate quoted paths actually known to this compilation.
+		const message = tsApi.flattenDiagnosticMessageText(diagnostic.messageText, "\n")
+			.replace(/'(\/[^'\r\n]*)'/g, (quoted, name) => {
+				if (project.files.has(name) || project.directories.has(name) ||
+						project.inputs.has("file:" + name) || project.inputs.has("directory:" + name)) {
+					return "'" + resourcePath(name) + "'";
+				}
+				return quoted;
+			});
 		return {
-			category: categoryName(tsApi, diagnostic.category),
+			category: categoryName(tsApi, diagnostic),
 			code: diagnostic.code || 0,
-			message: tsApi.flattenDiagnosticMessageText(diagnostic.messageText, "\n"),
-			file: file ? normalizePath(file.fileName) : "",
+			message,
+			file: file ? resourcePath(file.fileName) : "",
 			line: position ? position.line + 1 : 0,
 			column: position ? position.character + 1 : 0
 		};
 	}
 
-	function readTsConfig(tsApi, host) {
-		const configPath = "res://tsconfig.json";
-		if (!host.fileExists(configPath)) {
-			return { options: {}, rawCompilerOptions: {}, diagnostics: [], fileNames: [], hasConfig: false };
+	function createResolver(tsApi, fileSystem, options) {
+		const cache = tsApi.createModuleResolutionCache("/", projectPath, options);
+		const patterns = options.paths && tsApi.tryParsePatterns(options.paths);
+		const matchAlias = name => patterns && tsApi.matchPatternOrExact(patterns, name);
+
+		function resolve(specifier, containingFile, mode, redirect, compilerOptions = options) {
+			let name = specifier.replace(/\\/g, "/");
+			if (name === "godot") {
+				return { resolvedModule: {
+					resolvedFileName: GODOT_TYPES, extension: tsApi.Extension.Dts, isExternalLibraryImport: false
+				} };
+			}
+			if (name.startsWith("res://") || name.startsWith("/")) name = projectPath(name);
+			if (!name || (tsApi.isExternalModuleNameRelative(name) &&
+					!projectPath(name, path.posix.dirname(containingFile)))) {
+				return { resolvedModule: undefined };
+			}
+			// An alias prefix can have a different depth than the directory it
+			// maps to. Check the substituted paths before TS collapses excess "..".
+			if (name.includes("..") && !tsApi.isExternalModuleNameRelative(name)) {
+				const pattern = matchAlias(name);
+				if (pattern && typeof pattern !== "string") {
+					const key = tsApi.patternText(pattern);
+					const value = tsApi.matchedText(pattern, name);
+					const base = tsApi.getPathsBasePath(options, fileSystem);
+					const paths = options.paths[key].filter(entry => projectPath(entry.replace("*", () => value), base));
+					if (!paths.length) return { resolvedModule: undefined };
+					if (paths.length !== options.paths[key].length) compilerOptions = { ...compilerOptions, paths: { [key]: paths } };
+				} else if (!pattern && !projectPath(name, options.baseUrl || "/")) {
+					return { resolvedModule: undefined };
+				}
+			}
+			return tsApi.resolveModuleName(name, containingFile, compilerOptions, fileSystem, cache, redirect, mode);
+		}
+		return { cache, resolve, matchAlias };
+	}
+
+	function projectDependency(target) {
+		return target && !target.isExternalLibraryImport && target.resolvedFileName !== GODOT_TYPES &&
+			target.resolvedFileName.startsWith("/") && !target.resolvedFileName.includes("/node_modules/");
+	}
+
+	function createCompilerHost(tsApi, fileSystem, options, localImports, modules, diagnostics = []) {
+		const { cache, resolve, matchAlias } = createResolver(tsApi, fileSystem, options);
+
+		function resolveLiteral(literal, file, redirect, compilerOptions = options) {
+			const mode = tsApi.getModeForUsageLocation(file, literal, compilerOptions);
+			const result = resolve(literal.text, file.fileName, mode, redirect, compilerOptions);
+			const target = result.resolvedModule;
+			if (localImports && literal.pos >= 0 && projectDependency(target) && !file.fileName.includes("/node_modules/")) {
+				// The native metadata parser reads the literal as written in the
+				// source. Include type-only imports needed for property hints.
+				const module = modules[resourcePath(file.fileName)] ??= {};
+				const imports = module.imports ??= Object.create(null);
+				imports[literal.getText(file).slice(1, -1)] = resourcePath(target.resolvedFileName);
+				// Emission uses the exact checked occurrence, including resolution mode.
+				if (!localImports.has(file.fileName)) localImports.set(file.fileName, new Map());
+				localImports.get(file.fileName).set(literal.pos, target);
+			}
+			return result;
 		}
 
-		const config = tsApi.readConfigFile(configPath, host.readFile);
-		if (config.error) {
-			return { options: {}, rawCompilerOptions: {}, diagnostics: [config.error], fileNames: [], hasConfig: true };
+		// TypeScript collects import("x") but treats import(("x" as const)) as
+		// computed. Add only statically known dependencies to the file references.
+		// Leave the expression intact so its assertions are still type checked.
+		function collectWrappedImports(file) {
+			const references = [];
+			tsApi.forEachDynamicImportOrRequireCall(file, false, false, (_, argument) => {
+				const literal = tsApi.skipOuterExpressions(argument);
+				if (literal === argument || !tsApi.isStringLiteralLike(literal)) return;
+				const target = resolveLiteral(literal, file).resolvedModule;
+				if (!target && (literal.text.startsWith("res://") || tsApi.isExternalModuleNameRelative(literal.text) ||
+						(!isBuiltin(literal.text) && matchAlias(literal.text)))) {
+					diagnostics.push(projectError(tsApi, file, "Cannot find module '" + literal.text + "'.", literal));
+				}
+				if (projectDependency(target) && target.extension === tsApi.Extension.Ts && target.resolvedFileName !== file.fileName) {
+					references.push({ fileName: target.resolvedFileName, pos: literal.pos, end: literal.end });
+				}
+			});
+			if (references.length) file.referencedFiles = file.referencedFiles.concat(references);
 		}
 
-		const rawCompilerOptions = {
-			ignoreDeprecations: "6.0",
-			...((config.config && config.config.compilerOptions) || {})
-		};
-		const configObject = {
-			...(config.config || {}),
-			compilerOptions: rawCompilerOptions
-		};
-		const parsed = tsApi.parseJsonConfigFileContent(
-			configObject,
-			{
-					useCaseSensitiveFileNames: true,
-					fileExists: host.fileExists,
-					readFile: host.readFile,
-					readDirectory: host.readDirectory,
-					getCurrentDirectory: () => "res://",
-					onUnRecoverableConfigFileDiagnostic: () => {}
-				},
-			"res://"
-		);
-
 		return {
-			options: parsed.options || {},
-			rawCompilerOptions,
-			diagnostics: parsed.errors || [],
-			fileNames: (parsed.fileNames || []).map((fileName) => normalizePath(fileName)).sort(),
-			hasConfig: true
+			...fileSystem,
+			getModuleResolutionCache: () => cache,
+			resolveModuleNameLiterals: (literals, containingFile, redirect, compilerOptions, file) =>
+				literals.map(literal => resolveLiteral(literal, file, redirect, compilerOptions)),
+			getDefaultLibLocation: () => LIB_DIRECTORY,
+			getDefaultLibFileName: opts => LIB_DIRECTORY + "/" + tsApi.getDefaultLibFileName(opts),
+			getCanonicalFileName: projectPath,
+			useCaseSensitiveFileNames: () => true,
+			getNewLine: () => "\n",
+			writeFile: () => {},
+			getSourceFile(fileName, languageVersion) {
+				// Class scans only need project symbols, not the engine or npm typings.
+				if (!localImports && (fileName.includes("/node_modules/") || /\.d\.[cm]?ts$/.test(fileName))) return undefined;
+				const text = fileSystem.readFile(fileName);
+				if (text === undefined) return undefined;
+				const file = tsApi.createSourceFile(projectPath(fileName), text, languageVersion, true);
+				// Triple-slash path directives bypass module resolution. Translate
+				// their metadata only, preserving the text and all source offsets.
+				if (file.referencedFiles.length) {
+					file.referencedFiles = file.referencedFiles.flatMap(ref => {
+						const target = projectPath(ref.fileName, path.posix.dirname(file.fileName));
+						if (target) return [{ ...ref, fileName: target }];
+						diagnostics.push(projectError(tsApi, file, "Reference outside the Godot project: " + ref.fileName, ref));
+						return [];
+					});
+				}
+				if (localImports && (file.flags & tsApi.NodeFlags.PossiblyContainsDynamicImport) && isProjectScript(file)) {
+					collectWrappedImports(file);
+				}
+				return file;
+			}
 		};
 	}
 
-	function createBaseHost(context, tsApi) {
-		const recordInput = (fileName, exists, extra = {}) => {
-			// Failed probes matter too: adding a missing module must invalidate the cache.
-			const key = `${extra.directory ? "directory" : "file"}:${fileName}`;
-			context.inputs.set(key, { ...context.inputs.get(key), path: fileName, exists, ...extra });
-		};
-		const readFile = (fileName) => {
-			const normalized = normalizePath(fileName);
-			if (context.sourceMap.has(normalized)) {
-				return context.sourceMap.get(normalized);
-			}
-			if (!fs.existsSync(normalized)) {
-				recordInput(normalized, false, { source: null });
-				return undefined;
-			}
-			const source = fs.readFileSync(normalized, "utf8");
-			recordInput(normalized, true, { source });
-			return source;
-		};
-
-		const fileExists = (fileName) => {
-			const normalized = normalizePath(fileName);
-			if (context.sourceMap.has(normalized)) {
-				return true;
-			}
-			const exists = fs.existsSync(normalized);
-			recordInput(normalized, exists);
-			return exists;
-		};
-
-		const directoryExists = (directoryName) => {
-			const normalized = normalizeDirectoryPath(directoryName);
-			if (context.directories.has(normalized)) {
-				return true;
-			}
-			const exists = fs.existsSync(normalized) && fs.statSync(normalized).isDirectory();
-			recordInput(normalized, exists, { directory: true });
-			return exists;
-		};
-
-		const readDirectory = (directoryName, extensions, excludes, includes, depth) => {
-			return readDirectoryWithTypescript(tsApi, context, directoryName, extensions, excludes, includes, depth);
-		};
-
-		return {
-			fileExists,
-			readFile,
-			directoryExists,
-			readDirectory
-		};
-	}
-
-	function createHost(tsApi, context, options, config) {
-		const baseHost = createBaseHost(context, tsApi);
-		const host = tsApi.createCompilerHost(options, true);
-		host.useCaseSensitiveFileNames = () => true;
-		host.getCurrentDirectory = () => "res://";
-		host.getCanonicalFileName = (fileName) => normalizePath(fileName);
-		host.getNewLine = () => "\n";
-		host.fileExists = baseHost.fileExists;
-		host.readFile = baseHost.readFile;
-		host.directoryExists = baseHost.directoryExists;
-		host.readDirectory = baseHost.readDirectory;
-		host.getDirectories = () => [];
-		host.writeFile = () => {};
-		host.getSourceFile = (fileName, languageVersion) => {
-			const source = baseHost.readFile(fileName);
-			if (source === undefined) {
-				return undefined;
-			}
-			return tsApi.createSourceFile(normalizePath(fileName), source, languageVersion, true);
-		};
-		host.resolveModuleNames = (moduleNames, containingFile) => moduleNames.map((moduleName) => {
-			if (moduleName === "godot") {
-				return {
-					resolvedFileName: "res://addons/gode/types/godot.d.ts",
-					extension: tsApi.Extension.Dts,
-					isExternalLibraryImport: false
-				};
-			}
-			const sourceResolved = resolveProjectModule(tsApi, baseHost, moduleName, normalizePath(containingFile), config);
-			if (sourceResolved) {
-				return sourceResolved;
-			}
-			const packageResolved = resolvePackageModule(tsApi, baseHost, moduleName, normalizePath(containingFile));
-			if (packageResolved) {
-				return packageResolved;
-			}
-			const resolved = tsApi.resolveModuleName(
-				moduleName,
-				normalizePath(containingFile),
-				options,
-				host
-			).resolvedModule;
-			return resolved || undefined;
-		});
-
-		return host;
-	}
-
-	function defaultCompilerOptions(tsApi) {
+	function compilerOptions(tsApi, config) {
 		return {
 			target: tsApi.ScriptTarget.ES2022,
-			module: tsApi.ModuleKind.ESNext,
-			moduleResolution: tsApi.ModuleResolutionKind.Bundler || tsApi.ModuleResolutionKind.Node10,
-			jsx: tsApi.JsxEmit.React,
 			strict: true,
 			isolatedModules: true,
 			forceConsistentCasingInFileNames: true,
@@ -802,64 +422,25 @@
 			experimentalDecorators: true,
 			skipLibCheck: true,
 			types: [],
-			ignoreDeprecations: "6.0",
+			allowImportingTsExtensions: true,
+			...config.options,
+			module: tsApi.ModuleKind.ESNext,
+			moduleResolution: tsApi.ModuleResolutionKind.Bundler,
+			noEmit: true,
+			sourceMap: false,
 			inlineSourceMap: true,
 			inlineSources: true,
-			declaration: false,
-			noEmit: true
+			declaration: false
 		};
 	}
 
-	function sourceRootForSource(filePath) {
-		const normalized = normalizePath(filePath);
-		const slash = normalized.lastIndexOf("/");
-		if (slash < 0) {
-			return "";
-		}
-		for (const prefix of ["res://", "user://"]) {
-			if (normalized.startsWith(prefix) && slash < prefix.length) {
-				return prefix;
-			}
-		}
-		return normalized.slice(0, slash + 1);
+	function sourceRootForSource(fileName) {
+		return resourcePath(fileName.slice(0, fileName.lastIndexOf("/") + 1));
 	}
 
-	function isEmittableSource(filePath) {
-		const normalized = normalizePath(filePath).toLowerCase();
-		return (normalized.endsWith(".ts") || normalized.endsWith(".tsx")) && !normalized.endsWith(".d.ts");
-	}
-
-	function sourceToOutputPath(filePath) {
-		const normalized = normalizeResourcePath(filePath);
-		return normalized.replace(/\.tsx?$/i, ".js");
-	}
-
-	function resourcePathBody(filePath) {
-		const normalized = normalizeResourcePath(filePath);
-		return normalized.startsWith("res://") ? normalized.slice("res://".length) : normalized;
-	}
-
-	function relativeOutputSpecifier(fromSourcePath, toSourcePath) {
-		const fromDir = path.posix.dirname(resourcePathBody(fromSourcePath));
-		const targetPath = resourcePathBody(sourceToOutputPath(toSourcePath));
-		let relative = path.posix.relative(fromDir === "." ? "" : fromDir, targetPath).replace(/\\/g, "/");
-		if (!relative.startsWith(".")) {
-			relative = `./${relative}`;
-		}
-		return relative;
-	}
-
-	function isStringLiteralNode(tsApi, node) {
-		return node && (node.kind === tsApi.SyntaxKind.StringLiteral || node.kind === tsApi.SyntaxKind.NoSubstitutionTemplateLiteral);
-	}
-
-	function rewrittenProjectModuleSpecifier(tsApi, baseHost, specifierText, sourcePath, config) {
-		const resolved = resolveProjectModule(tsApi, baseHost, specifierText, sourcePath, config);
-		if (!resolved || !isEmittableSource(resolved.resolvedFileName)) {
-			return "";
-		}
-		const replacement = relativeOutputSpecifier(sourcePath, resolved.resolvedFileName);
-		return replacement === specifierText ? "" : replacement;
+	function relativeOutputSpecifier(fromSource, toSource) {
+		const relative = path.posix.relative(path.posix.dirname(fromSource), toSource.replace(/\.ts$/i, ".js"));
+		return relative.startsWith("../") ? relative : "./" + relative;
 	}
 
 	function findDefaultClass(tsApi, sourceFile) {
@@ -885,37 +466,65 @@
 			statement.name && statement.name.text === exportedName);
 	}
 
-	function isGodotScriptClass(tsApi, program, classNode) {
-		if (!classNode) {
-			return false;
+	// The editor scan skips the large engine declaration file. Follow each
+	// import and re-export back to the name used at the engine boundary.
+	function importedBaseName(tsApi, checker, expression) {
+		const seen = new Set();
+		let name = (expression.name ?? expression).text;
+		let symbol = checker.getSymbolAtLocation(expression);
+		while (symbol && (symbol.flags & tsApi.SymbolFlags.Alias) && !seen.has(symbol)) {
+			seen.add(symbol);
+			const specifier = symbol.declarations?.find(tsApi.isImportOrExportSpecifier);
+			if (specifier) name = (specifier.propertyName ?? specifier.name).text;
+			symbol = checker.getImmediateAliasedSymbol(symbol);
 		}
-		const checker = program.getTypeChecker();
-		const visited = new Set();
-		function inheritsGodotObject(type) {
-			const symbol = type.getSymbol();
-			if (!symbol || visited.has(symbol)) {
-				return false;
-			}
-			visited.add(symbol);
-			return (symbol.declarations || []).some(declaration => {
-				if (!tsApi.isClassDeclaration(declaration) && !tsApi.isClassExpression(declaration)) {
-					return false;
-				}
-				if (declaration.name && (declaration.name.text === "GodotObject" || declaration.name.text === "_GodotObject") &&
-						normalizePath(declaration.getSourceFile().fileName) === "res://addons/gode/types/godot.d.ts") {
-					return true;
-				}
-				// Follow runtime extends clauses, not implemented or merged interfaces.
-				return (declaration.heritageClauses || []).some(clause =>
-					clause.token === tsApi.SyntaxKind.ExtendsKeyword && clause.types.some(base =>
-						inheritsGodotObject(checker.getTypeAtLocation(base.expression))));
-			});
-		}
-		return inheritsGodotObject(checker.getTypeAtLocation(classNode));
+		return name === "GodotObject" ? "Object" : name;
 	}
 
-	function scriptMethodArgumentCounts(tsApi, program, sourcePath) {
-		const sourceFile = program.getSourceFile(sourcePath);
+	function isGlobalClass(tsApi, node) {
+		return tsApi.getDecorators(node)?.some(decorator => {
+			let expr = tsApi.skipParentheses(decorator.expression);
+			if (tsApi.isCallExpression(expr) && !expr.arguments.length) expr = tsApi.skipParentheses(expr.expression);
+			return tsApi.isIdentifier(expr) && expr.text === "GlobalClass";
+		});
+	}
+
+	// Follow actual extends declarations through aliases, re-exports and local
+	// base classes. A script resource represents the file's default class only.
+	function scriptInheritance(tsApi, program, classNode, scan = false) {
+		const checker = program.getTypeChecker();
+		const visited = new Set();
+		const info = {};
+		for (let node = classNode; node && !visited.has(node);) {
+			visited.add(node);
+			const file = node.getSourceFile();
+			if (file.fileName === GODOT_TYPES && node.name) {
+				const name = node.name.text;
+				if (name === "GodotObject" || name === "_GodotObject") {
+					info.nativeBase ??= "Object";
+					return info;
+				}
+				info.nativeBase ??= name;
+			} else if (file !== classNode.getSourceFile() && isProjectScript(file) && node === findDefaultClass(tsApi, file)) {
+				info.base ??= resourcePath(file.fileName);
+				if (node.name && !info.globalBase && isGlobalClass(tsApi, node)) {
+					info.globalBase = node.name.text;
+					if (scan) return info;
+				}
+			}
+			const base = node.heritageClauses?.find(clause => clause.token === tsApi.SyntaxKind.ExtendsKeyword)?.types[0];
+			if (!base) break;
+			node = checker.getTypeAtLocation(base.expression).getSymbol()?.declarations?.find(declaration =>
+				tsApi.isClassDeclaration(declaration) || tsApi.isClassExpression(declaration));
+			if (!node && scan) {
+				info.nativeBase = importedBaseName(tsApi, checker, base.expression);
+				return info;
+			}
+		}
+		return undefined;
+	}
+
+	function scriptMethodArgumentCounts(tsApi, program, sourceFile) {
 		const classNode = sourceFile && findDefaultClass(tsApi, sourceFile);
 		if (!classNode) {
 			return [];
@@ -924,7 +533,7 @@
 		return checker.getPropertiesOfType(checker.getTypeAtLocation(classNode)).flatMap(property => {
 			// Native methods are handled by Godot, not by the script instance.
 			if (!(property.declarations || []).some(declaration =>
-					normalizePath(declaration.getSourceFile().fileName) !== "res://addons/gode/types/godot.d.ts")) {
+					declaration.getSourceFile().fileName !== GODOT_TYPES)) {
 				return [];
 			}
 			const type = checker.getNonNullableType(checker.getTypeOfSymbolAtLocation(property, classNode));
@@ -935,7 +544,7 @@
 
 	// Use the checked program, not transpileModule's isolated syntax tree. A
 	// type-only dependency can change the shape without changing this source.
-	function reloadMetadata(ts, program, path) {
+	function reloadMetadata(ts, program, file, modules) {
 		const checker = program.getTypeChecker();
 		const result = new Map();
 		const unknown = Symbol();
@@ -951,11 +560,11 @@
 			const label = checker.typeToString(type, undefined, ts.TypeFormatFlags.NoTruncation);
 			if (!(type.flags & ts.TypeFlags.Object)) return label;
 			const declaration = type.symbol?.declarations?.[0];
-			const source = declaration && normalizePath(declaration.getSourceFile().fileName);
+			const source = declaration && resourcePath(declaration.getSourceFile().fileName);
 			// A project class is recreated when its module is evaluated again.
 			// Plain JS objects keep the old prototype, unlike attached Godot scripts.
 			if (declaration && (ts.isClassDeclaration(declaration) || ts.isClassExpression(declaration)) &&
-					!declaration.getSourceFile().isDeclarationFile && !isGodotScriptClass(ts, program, declaration)) {
+					!declaration.getSourceFile().isDeclarationFile && !scriptInheritance(ts, program, declaration)) {
 				dependsOnClass = true;
 			}
 			if (declaration && (ts.isClassDeclaration(declaration) || source.includes("/addons/gode/types/") ||
@@ -970,10 +579,15 @@
 				child(checker.getTypeOfSymbolAtLocation(p, p.valueDeclaration || declaration))]);
 			return [label, calls, fields, checker.getIndexInfosOfType(type).map(i => [child(i.keyType), child(i.type)])];
 		}
-		const file = program.getSourceFile(path);
+		const defaultClass = findDefaultClass(ts, file);
 		for (const node of file.statements) {
-			if (!ts.isClassDeclaration(node) || !isGodotScriptClass(ts, program, node)) continue;
-			const info = { owner: path + ":" + (node.name?.text || "default"), private: false, fields: [] };
+			if (!ts.isClassDeclaration(node)) continue;
+			const inheritance = scriptInheritance(ts, program, node);
+			if (!inheritance) continue;
+			if (node === defaultClass) {
+				Object.assign(modules[resourcePath(file.fileName)] ??= {}, inheritance);
+			}
+			const info = { owner: resourcePath(file.fileName) + ":" + (node.name?.text || "default"), private: false, fields: [] };
 			const members = node.members.flatMap(m => ts.isConstructorDeclaration(m) ?
 				m.parameters.filter(p => ts.isParameterPropertyDeclaration(p, m)) : [m]);
 			for (const m of members) {
@@ -997,20 +611,10 @@
 		return result;
 	}
 
-	function createProjectModuleSpecifierTransformer(tsApi, sourcePath, context, config, metadata, argumentCounts) {
-		const baseHost = createBaseHost(context, tsApi);
-
+	function createScriptClassTransformer(tsApi, sourcePath, metadata, argumentCounts) {
 		return (transformContext) => {
-			const factory = transformContext.factory || tsApi.factory;
+			const factory = transformContext.factory;
 			let defaultClass;
-
-			function rewriteModuleSpecifier(specifierNode) {
-				if (!isStringLiteralNode(tsApi, specifierNode)) {
-					return specifierNode;
-				}
-				const replacement = rewrittenProjectModuleSpecifier(tsApi, baseHost, specifierNode.text, sourcePath, config);
-				return replacement ? factory.createStringLiteral(replacement) : specifierNode;
-			}
 
 			function preserveNativeSignal(member) {
 				if (!tsApi.isPropertyDeclaration(member) || member.initializer || !tsApi.isIdentifier(member.name) ||
@@ -1073,7 +677,7 @@
 						factory.createComputedPropertyName(factory.createCallExpression(
 							factory.createPropertyAccessExpression(factory.createIdentifier("Symbol"), "for"),
 							undefined, [factory.createStringLiteral("__gode.script_path__")])),
-						undefined, undefined, factory.createStringLiteral(sourcePath));
+						undefined, undefined, factory.createStringLiteral(resourcePath(sourcePath)));
 					// Signal annotations are native declarations only on actual Godot
 					// subclasses. Ordinary TypeScript classes keep their field semantics.
 					const members = info ? node.members.map(preserveNativeSignal) : node.members;
@@ -1088,156 +692,147 @@
 					node = factory.updateClassDeclaration(node, node.modifiers, node.name,
 						node.typeParameters, node.heritageClauses, [...(hasBase ? [marker] : []), counts, ...members]);
 				}
-				if (tsApi.isImportDeclaration(node) && node.moduleSpecifier) {
-					const moduleSpecifier = rewriteModuleSpecifier(node.moduleSpecifier);
-					if (moduleSpecifier !== node.moduleSpecifier) {
-						return factory.updateImportDeclaration(
-								node,
-								node.modifiers,
-								node.importClause,
-								moduleSpecifier,
-								node.attributes || node.assertClause);
-					}
-				}
-
-				if (tsApi.isExportDeclaration(node) && node.moduleSpecifier) {
-					const moduleSpecifier = rewriteModuleSpecifier(node.moduleSpecifier);
-					if (moduleSpecifier !== node.moduleSpecifier) {
-						return factory.updateExportDeclaration(
-								node,
-								node.modifiers,
-								node.isTypeOnly,
-								node.exportClause,
-								moduleSpecifier,
-								node.attributes || node.assertClause);
-					}
-				}
-
-				if (tsApi.isCallExpression(node) &&
-						node.expression.kind === tsApi.SyntaxKind.ImportKeyword &&
-						node.arguments.length > 0) {
-					const moduleSpecifier = rewriteModuleSpecifier(node.arguments[0]);
-					if (moduleSpecifier !== node.arguments[0]) {
-						const args = [moduleSpecifier, ...Array.prototype.slice.call(node.arguments, 1)];
-						return factory.updateCallExpression(node, node.expression, node.typeArguments, args);
-					}
-				}
-				return tsApi.visitEachChild(node, visit, transformContext);
+				return node;
 			}
 
 			return (sourceFile) => {
 				defaultClass = findDefaultClass(tsApi, sourceFile);
-				return tsApi.visitNode(sourceFile, visit);
+				return tsApi.visitEachChild(sourceFile, visit, transformContext);
 			};
 		};
 	}
 
-	function projectRootNames(config, sources) {
-		if (config.hasConfig) {
-			return config.fileNames.slice();
-		}
-		return sources.map((source) => normalizePath(source.path));
+	// A project may use paths to supply declarations for an installed package.
+	// Resolve without the project aliases before preserving its bare name.
+	function isExternalPackage(tsApi, name, source, host) {
+		if (name.startsWith("res://") || tsApi.isExternalModuleNameRelative(name)) return false;
+		if (isBuiltin(name)) return true;
+		const options = { moduleResolution: tsApi.ModuleResolutionKind.Bundler };
+		return tsApi.resolveModuleName(name, source.fileName, options, host).resolvedModule?.isExternalLibraryImport;
 	}
 
-	function emittableProgramSources(program) {
-		const outputs = [];
-		for (const sourceFile of program.getSourceFiles()) {
-			const sourcePath = normalizePath(sourceFile.fileName);
-			if (!sourcePath.startsWith("res://") || sourcePath.includes("/node_modules/") || !isEmittableSource(sourcePath)) {
-				continue;
+	// Run after TypeScript removes type-only imports. Only literals resolved by
+	// the checked Program can be rewritten, including re-exports and import().
+	function createProjectModuleSpecifierTransformer(tsApi, source, imports, host, diagnostics) {
+		return context => {
+			function visit(node) {
+				if (!tsApi.isStringLiteralLike(node)) return tsApi.visitEachChild(node, visit, context);
+				const target = imports.get(node.pos);
+				if (!target) return node;
+				const file = target.resolvedFileName;
+				if (target.extension === tsApi.Extension.Mts || target.extension === tsApi.Extension.Cts) {
+					diagnostics.push(projectError(tsApi, source, "Cannot emit " + resourcePath(file) +
+						". Use a .ts file for a runtime import.", node));
+					return node;
+				}
+				const runtime = file.replace(/\.d\.([cm]?)ts$/, ".$1js");
+				if (runtime !== file && !host.fileExists(runtime)) {
+					if (isExternalPackage(tsApi, node.text, source, host)) return node;
+					diagnostics.push(projectError(tsApi, source, "No runtime module for " + resourcePath(file) +
+						". Use a type-only import or provide " + resourcePath(runtime) + ".", node));
+					return node;
+				}
+				const name = relativeOutputSpecifier(source.fileName, runtime);
+				return name === node.text ? node : context.factory.createStringLiteral(name);
 			}
-			outputs.push({
-				path: sourcePath,
-				source: sourceFile.text
-			});
-		}
-		outputs.sort((left, right) => left.path.localeCompare(right.path));
-		return outputs;
+			return file => tsApi.visitNode(file, visit);
+		};
 	}
 
 	globalThis.__gode_collect_typescript_project_sources = function(projectRoot, directoryEntries) {
 		try {
 			const tsApi = getTypescript();
-			const context = createSourceContext([], projectRoot, directoryEntries);
-			const host = createBaseHost(context, tsApi);
+			const { host } = createProjectFileSystem(tsApi, [], projectRoot, directoryEntries);
 			const config = readTsConfig(tsApi, host);
-			// Missing explicit files are diagnosed by createProgram, rather than by native reads.
-			return { ok: true, files: config.fileNames.filter(host.fileExists), diagnostics: [] };
+			// Let createProgram diagnose missing explicit files instead of reading them here.
+			const files = (config.fileNames || []).filter(host.fileExists).map(resourcePath);
+			return { ok: true, files, diagnostics: [] };
 		} catch (error) {
 			return { ok: false, files: [], diagnostics: [{ category: "error", code: 0,
 				message: String(error.stack || error), file: "", line: 0, column: 0 }] };
 		}
 	};
 
+	// Editor scans must work before compilation and while scripts have errors.
+	globalThis.__gode_inspect_typescript_source = function({ source, specifiers }) {
+		const tsApi = getTypescript();
+		const { host } = createProjectFileSystem(tsApi, []);
+		const config = readTsConfig(tsApi, host);
+		const options = compilerOptions(tsApi, config);
+		const fileName = projectPath(source);
+		if (!specifiers) {
+			// Bind only the global script's imports. No project check, emit, or
+			// execution is needed to follow aliases and re-exports.
+			const scanOptions = { ...options, noLib: true, lib: undefined, types: [] };
+			const program = tsApi.createProgram([fileName], scanOptions, createCompilerHost(tsApi, host, scanOptions));
+			const file = program.getSourceFile(fileName);
+			return (file && scriptInheritance(tsApi, program, findDefaultClass(tsApi, file), true)) || {};
+		}
+		const { resolve } = createResolver(tsApi, host, options);
+		const imports = Object.create(null);
+		for (const specifier of specifiers) {
+			const target = resolve(specifier, fileName, tsApi.ModuleKind.ESNext).resolvedModule;
+			if (projectDependency(target)) imports[specifier] = resourcePath(target.resolvedFileName);
+		}
+		return { imports };
+	};
+
 	globalThis.__gode_compile_typescript_project = function(files) {
 		try {
 			const tsApi = getTypescript();
-			const sources = Array.isArray(files) ? files : [];
-			const context = createSourceContext(sources);
-			const baseHost = createBaseHost(context, tsApi);
-			const config = readTsConfig(tsApi, baseHost);
-			const compilerOptions = {
-				...defaultCompilerOptions(tsApi),
-				...config.options,
-				module: tsApi.ModuleKind.ESNext,
-				moduleResolution: tsApi.ModuleResolutionKind.Bundler || tsApi.ModuleResolutionKind.Node10,
-				noEmit: true,
-				sourceMap: false,
-				inlineSourceMap: true,
-				inlineSources: true,
-				declaration: false,
-				allowImportingTsExtensions: false
-			};
-			const host = createHost(tsApi, context, compilerOptions, config);
-			const rootNames = projectRootNames(config, sources);
-			for (const internalType of ["res://addons/gode/types/globals.d.ts"]) {
-				if (fs.existsSync(internalType) && !rootNames.includes(internalType)) {
-					rootNames.push(internalType);
-				}
-			}
+			const project = createProjectFileSystem(tsApi, Array.isArray(files) ? files : []);
+			const config = readTsConfig(tsApi, project.host);
+			const options = compilerOptions(tsApi, config);
+			const modules = Object.create(null);
+			const localImports = new Map();
+			const diagnostics = [...config.diagnostics];
+			const host = createCompilerHost(tsApi, project.host, options, localImports, modules, diagnostics);
+			const roots = new Set(config.fileNames ?? project.files.keys());
+			if (host.fileExists(GLOBAL_TYPES)) roots.add(GLOBAL_TYPES);
 
-			const program = tsApi.createProgram(rootNames, compilerOptions, host);
-			const diagnostics = [...config.diagnostics, ...tsApi.getPreEmitDiagnostics(program)];
-			const emitOptions = {
-				...compilerOptions,
-				noEmit: false,
-				noEmitOnError: false
-			};
+			const program = tsApi.createProgram([...roots], options, host);
+			diagnostics.push(...tsApi.getPreEmitDiagnostics(program));
+			const sources = program.getSourceFiles().filter(isProjectScript);
 			const outputs = [];
 
-			for (const source of emittableProgramSources(program)) {
-				const sourcePath = source.path;
-				const sourceEmitOptions = {
-					...emitOptions,
-					sourceRoot: sourceRootForSource(sourcePath)
-				};
-				const result = tsApi.transpileModule(String(source.source || ""), {
-					compilerOptions: sourceEmitOptions,
-					fileName: sourcePath,
+			sources.sort((a, b) => tsApi.compareStringsCaseSensitive(a.fileName, b.fileName));
+			for (const source of sources) {
+				const fileName = source.fileName;
+				const imports = localImports.get(fileName);
+				const result = tsApi.transpileModule(source.text, {
+					compilerOptions: {
+						...options,
+						noEmit: false,
+						noEmitOnError: false,
+						allowImportingTsExtensions: false,
+						// The Program already checked rootDir. Each inline map is
+						// relative to its own source directory, not the project root.
+						rootDir: undefined,
+						configFilePath: undefined,
+						sourceRoot: sourceRootForSource(fileName)
+					},
+					fileName,
 					reportDiagnostics: true,
 					transformers: {
-						before: [createProjectModuleSpecifierTransformer(tsApi, sourcePath, context, config,
-							reloadMetadata(tsApi, program, sourcePath), scriptMethodArgumentCounts(tsApi, program, sourcePath))]
+						before: [createScriptClassTransformer(tsApi, fileName, reloadMetadata(tsApi, program, source, modules),
+							scriptMethodArgumentCounts(tsApi, program, source))],
+						after: imports ? [createProjectModuleSpecifierTransformer(tsApi, source, imports, host, diagnostics)] : []
 					}
 				});
 				outputs.push({
-					source: sourcePath,
+					source: resourcePath(fileName),
 					code: result.outputText || "",
 					sourceMap: result.sourceMapText || ""
 				});
-				if (result.diagnostics) {
-					diagnostics.push(...result.diagnostics);
-				}
+				if (result.diagnostics) diagnostics.push(...result.diagnostics);
 			}
 
-			const diagnosticsOut = diagnostics.map((diagnostic) => diagnosticToObject(tsApi, diagnostic));
-			const hasErrors = diagnostics.some((diagnostic) => diagnostic.category === tsApi.DiagnosticCategory.Error);
 			return {
-				ok: !hasErrors,
-				outputs,
-				diagnostics: diagnosticsOut,
-				inputs: Array.from(context.inputs.values()).sort((left, right) =>
-					left.path.localeCompare(right.path) || Number(!!left.directory) - Number(!!right.directory))
+				ok: !diagnostics.some(diagnostic => diagnostic.category === tsApi.DiagnosticCategory.Error),
+				outputs, modules,
+				diagnostics: diagnostics.map(diagnostic => diagnosticToObject(tsApi, diagnostic, project)),
+				inputs: Array.from(project.inputs.values()).sort((left, right) =>
+					left.path.localeCompare(right.path) || Number(left.directory) - Number(right.directory))
 			};
 		} catch (error) {
 			return {
@@ -1253,5 +848,5 @@
 				}]
 			};
 		}
-};
+	};
 })();

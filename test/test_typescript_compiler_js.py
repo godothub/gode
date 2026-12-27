@@ -34,9 +34,18 @@ class TypeScriptCompilerScriptTests(unittest.TestCase):
 				const realReadFileSync = fs.readFileSync.bind(fs);
 				const realStatSync = fs.statSync.bind(fs);
 				const realRequire = Module.prototype.require;
+				// An excluded dependency still has parent directories on disk.
+				const directories = new Set(["res://"]);
+				for (const file of virtualFiles.keys()) {
+					let end = file.lastIndexOf("/");
+					while (end > "res://".length) {
+						directories.add(file.slice(0, end));
+						end = file.lastIndexOf("/", end - 1);
+					}
+				}
 				fs.existsSync = (filePath) => {
 					const normalized = normalize(filePath);
-					if (virtualFiles.has(normalized)) {
+					if (virtualFiles.has(normalized) || directories.has(normalized)) {
 						return true;
 					}
 					if (normalized.startsWith("res://")) {
@@ -51,8 +60,13 @@ class TypeScriptCompilerScriptTests(unittest.TestCase):
 					}
 					return realReadFileSync(filePath, encoding);
 				};
-				fs.statSync = (filePath, ...args) => virtualFiles.has(normalize(filePath))
-					? { isFile: () => true, isDirectory: () => false } : realStatSync(filePath, ...args);
+				fs.statSync = (filePath, ...args) => {
+					const name = normalize(filePath);
+					if (name.startsWith("res://")) {
+						return { isFile: () => virtualFiles.has(name), isDirectory: () => directories.has(name) };
+					}
+					return realStatSync(filePath, ...args);
+				};
 				Module.prototype.require = function(request) {
 					if (request === "res://addons/gode/tsc/lib/typescript.js") {
 						return realRequire.call(this, typescriptPath);
@@ -67,7 +81,7 @@ class TypeScriptCompilerScriptTests(unittest.TestCase):
 						return globalThis.__gode_collect_typescript_project_sources("/__gode_project__", directoryEntries);
 					}
 					const sources = Array.from(virtualFiles.entries())
-						.filter(([path]) => path.endsWith(".ts") || path.endsWith(".tsx") || path.endsWith(".d.ts"))
+						.filter(([path]) => path.endsWith(".ts"))
 						.filter(([path]) => !sourcePaths || sourcePaths.has(path))
 						.map(([path, source]) => ({ path, source }));
 					return globalThis.__gode_compile_typescript_project(sources);
@@ -131,12 +145,277 @@ class TypeScriptCompilerScriptTests(unittest.TestCase):
 			"""
 		)
 
+	def test_root_scripts_use_the_same_identity_for_discovery_type_check_and_emit(self):
+		self.run_compiler_fixture(
+			r"""
+			const defaults = JSON.parse(fs.readFileSync(projectRoot + "/example/addons/gode/config/tsconfig.json", "utf8"));
+			const files = new Map([
+				["res://tsconfig.json", JSON.stringify(defaults)],
+				["res://Node2d.ts", "import { spin } from './scripts/child'; export const result = spin;"],
+				["res://SpinSprite.ts", "export const speed: Speed = 42;"],
+				["res://types.d.ts", "type Speed = number;"],
+				["res://scripts/child.ts", "export { speed as spin } from '../SpinSprite';"],
+				["res://scripts/SpinSprite.ts", "export const speed = 0;"]
+			]);
+			const listing = new Map([
+				["res://", { files: ["Node2d.ts", "SpinSprite.ts", "types.d.ts", "tsconfig.json"], directories: ["scripts"] }],
+				["res://scripts", { files: ["child.ts", "SpinSprite.ts"], directories: [] }]
+			]);
+			const discovered = runCompiler(files, null, name => listing.get(name));
+			assertOk(discovered);
+			const paths = [...files.keys()].filter(name => name.endsWith(".ts")).sort();
+			if (JSON.stringify(discovered.files) !== JSON.stringify(paths)) {
+				throw new Error("Wrong project roots: " + JSON.stringify(discovered));
+			}
+			for (const config of [defaults, {
+				compilerOptions: { ...defaults.compilerOptions, rootDir: ".", outDir: "dist" },
+				files: paths.map(name => name.slice(6))
+			}]) {
+				files.set("res://tsconfig.json", JSON.stringify(config));
+				const result = runCompiler(files, new Set(discovered.files));
+				assertOk(result);
+				const emitted = new Map(result.outputs.map(o => [o.source, o.code]));
+				if (emitted.size !== 4 || result.outputs.length !== 4 ||
+						!emitted.get("res://Node2d.ts").includes("./scripts/child.js") ||
+						!emitted.get("res://scripts/child.ts").includes("../SpinSprite.js")) {
+					throw new Error("Root imports were lost or duplicated: " + [...emitted.keys()]);
+				}
+				for (const [source, code] of emitted) {
+					const map = JSON.parse(Buffer.from(code.split("base64,").at(-1), "base64"));
+					if (map.sources.length !== 1 || map.sourceRoot + map.sources[0] !== source ||
+							map.file !== source.split("/").at(-1).replace(/\.ts$/, ".js") ||
+							map.sourcesContent[0] !== files.get(source)) {
+						throw new Error("Invalid inline map for " + source + ": " + JSON.stringify(map));
+					}
+				}
+				if (result.inputs.some(input => !input.path.startsWith("res://") || input.path.endsWith(".ts.ts"))) {
+					throw new Error("A compiler path leaked into the Godot cache");
+				}
+			}
+			"""
+		)
+
+	def test_root_diagnostics_and_declaration_references_use_resource_names(self):
+		self.run_compiler_fixture(
+			r"""
+			const name = "入口 文件.ts";
+			const resource = "res://" + name;
+			const files = new Map([
+				["res://tsconfig.json", JSON.stringify({
+					compilerOptions: { types: [], skipLibCheck: true },
+					files: ["scripts/uses.ts", name, "missing.ts"]
+				})],
+				["res://env.d.ts", "declare const current: number;"],
+				["res://scripts/uses.ts", '/// <reference path="../env.d.ts" />\nexport const value = current;'],
+				[resource, 'export const tag: "expected" = "/env.d.ts";']
+			]);
+			const roots = runCompiler(files, null, () => ({ files: [], directories: [] }));
+			assertOk(roots);
+			if (roots.files.includes("res://missing.ts")) throw new Error("Missing file selected for a native read");
+			const result = runCompiler(files, new Set(roots.files));
+			const missing = result.diagnostics.find(d => d.code === 6053);
+			const type = result.diagnostics.find(d => d.code === 2322);
+			if (result.ok || result.diagnostics.length !== 2 || !missing?.message.includes("res://missing.ts") ||
+					type?.file !== resource || type.line !== 1 || !type.message.includes('"/env.d.ts"')) {
+				throw new Error("Wrong resource diagnostics: " + JSON.stringify(result.diagnostics));
+			}
+			if (!result.inputs.some(i => i.path === "res://env.d.ts" && i.source === files.get(i.path)) ||
+					!result.inputs.some(i => i.path === "res://missing.ts" && !i.exists)) {
+				throw new Error("Root declaration or failed lookup was not tracked");
+			}
+			files.set("res://missing.ts", "export {};");
+			const reference = '/// <reference path="res://env.d.ts" />\nexport const value = current;';
+			files.set("res://scripts/uses.ts", reference);
+			files.set(resource, "export const tag: number = current;");
+			const fixed = runCompiler(files, new Set(["res://scripts/uses.ts", resource, "res://missing.ts"]));
+			assertOk(fixed);
+			if (!fixed.outputs.some(o => o.source === resource)) throw new Error("Missing root script output");
+			const script = fixed.outputs.find(o => o.source === "res://scripts/uses.ts");
+			const map = JSON.parse(Buffer.from(script.code.split("base64,").at(-1), "base64"));
+			if (map.sourcesContent[0] !== reference) throw new Error("Reference metadata changed the source text");
+			"""
+		)
+
+	def test_local_paths_do_not_silently_fall_back_to_files_in_the_project_root(self):
+		self.run_compiler_fixture(
+			r"""
+			const files = new Map([
+				["res://shared.ts", "export const value = 1;"],
+				["res://src/main.ts", "export { value } from '../shared.ts';"]
+			]);
+			for (const name of ["../shared.ts", "C:\\outside\\shared.ts", "user://shared.ts"]) {
+				files.set("res://tsconfig.json", JSON.stringify({ files: [name] }));
+				const result = runCompiler(files);
+				if (result.ok || result.outputs.length || !result.diagnostics.some(d =>
+						d.file === "res://tsconfig.json" && d.message.includes(name))) {
+					throw new Error("Invalid project file fell back to a local script: " + JSON.stringify(result.diagnostics));
+				}
+			}
+			files.set("res://index.ts", "export const value = 1;");
+			files.set("res://shared.ts", "export { value } from '..';");
+			files.set("res://tsconfig.json", JSON.stringify({files: ["shared.ts"]}));
+			if (!runCompiler(files).diagnostics.some(d => d.code === 2307 && d.file === "res://shared.ts")) {
+				throw new Error("A parent-directory import resolved to the root index");
+			}
+			files.set("res://shared.ts", "export const value = 1;");
+			files.set("res://tsconfig.json", JSON.stringify({ extends: "./config/base.json" }));
+			files.set("res://config/base.json", JSON.stringify({ compilerOptions: { baseUrl: "../.." } }));
+			if (!runCompiler(files).diagnostics.some(d => d.file === "res://config/base.json" && d.message.includes("baseUrl"))) {
+				throw new Error("An inherited path escaped its project");
+			}
+			files.set("res://config/base.json", JSON.stringify({
+				compilerOptions: {
+					allowImportingTsExtensions: true, noEmit: true,
+					paths: { "alias/sub/*": ["./*"], "@/*": ["./*", "./sub/*"] }
+				},
+				files: ["../src\\main.ts"]
+			}));
+			const valid = runCompiler(files);
+			assertOk(valid);
+			if (!valid.outputs.find(o => o.source === "res://src/main.ts")?.code.includes("../shared.js")) {
+				throw new Error("Valid parent import was not emitted");
+			}
+			files.set("res://src/main.ts", "export { value } from '@/../../shared';");
+			assertOk(runCompiler(files));
+			for (const specifier of ["res://../shared", "../../shared", "alias/sub/../../shared", "@/../../../shared"]) {
+				files.set("res://src/main.ts", "export { value } from '" + specifier + "';");
+				const invalid = runCompiler(files);
+				if (invalid.ok || !invalid.diagnostics.some(d => d.code === 2307 && d.message.includes(specifier)) ||
+						invalid.outputs.some(o => o.code.includes("../shared.js"))) {
+					throw new Error("Import escaped the project: " + JSON.stringify(invalid.diagnostics));
+				}
+			}
+			files.set("res://src/main.ts", '/// <reference path="../../shared.ts" />\nexport {};');
+			const reference = runCompiler(files);
+			if (reference.ok || !reference.diagnostics.some(d => d.file === "res://src/main.ts" && d.line === 1)) {
+				throw new Error("A reference escaped the project: " + JSON.stringify(reference.diagnostics));
+			}
+			"""
+		)
+
+	def test_checked_resolutions_drive_imports_reexports_and_dynamic_imports(self):
+		self.run_compiler_fixture(
+			r"""
+			const files = new Map([
+				["res://tsconfig.json", JSON.stringify({
+					compilerOptions: { types: [], rootDirs: ["src", "generated"], paths: {"@root": ["./shared.ts"], "@lazy": ["./lazy"]} },
+					files: ["src/main.ts", "generated/dep.ts", "shared.ts", "src/local.ts"]
+				})],
+				["res://generated/dep.ts", "export const n = 42;"],
+				["res://shared.ts", "export const shared = 7;"],
+				["res://lazy.ts", "export const lazy = 3;"],
+				["res://src/local.ts", "export const local = 1;"],
+				["res://src/main.ts", [
+					"import { n } from './dep';",
+					"export { n } from './dep';",
+					"export const load = () => import('./dep');",
+					"export const lazy = () => import(('@lazy' as const));",
+					"export { shared } from '@root';",
+					"export { local } from 'res://src/local';",
+					"export const str = './dep';",
+					"export const read = (path: string) => import(path);",
+					"export const answer = n;"
+				].join("\n")]
+			]);
+			const result = runCompiler(files, new Set(["res://src/main.ts"]));
+			assertOk(result);
+			const code = result.outputs.find(o => o.source === "res://src/main.ts").code;
+			if (!code.includes("../lazy.js") || !result.outputs.some(o => o.source === "res://lazy.ts") ||
+					result.modules["res://src/main.ts"].imports["@lazy"] !== "res://lazy.ts") {
+				throw new Error("A wrapped literal import was not included in the project:\n" + code);
+			}
+			if (code.split("../generated/dep.js").length !== 4 || !code.includes("../shared.js") ||
+					!code.includes("./local.js") || !code.includes("'./dep'") || !code.includes("import(path)")) {
+				throw new Error("Emitted imports disagree with the checked program:\n" + code);
+			}
+			const config = JSON.parse(files.get("res://tsconfig.json"));
+			config.compilerOptions.baseUrl = "res://";
+			config.compilerOptions.rootDirs = ["res://src", "res://generated"];
+			config.compilerOptions.paths["@root"] = ["res://shared.ts"];
+			files.set("res://tsconfig.json", JSON.stringify(config));
+			const resources = runCompiler(files);
+			assertOk(resources);
+			if (JSON.stringify(resources.outputs) !== JSON.stringify(result.outputs)) {
+				throw new Error("Equivalent resource paths changed the generated code");
+			}
+			files.set("res://src/dep.ts", "export const n = 2;");
+			const next = runCompiler(files);
+			assertOk(next);
+			const updated = next.outputs.find(o => o.source === "res://src/main.ts").code;
+			if (updated.includes("../generated/dep.js") || updated.split("./dep.js").length !== 4) {
+				throw new Error("Resolution was reused across compiles:\n" + updated);
+			}
+			files.delete("res://lazy.ts");
+			const missing = runCompiler(files);
+			if (missing.ok || !missing.diagnostics.some(d => d.file === "res://src/main.ts" && d.message.includes("@lazy"))) {
+				throw new Error("A missing wrapped import was left for runtime");
+			}
+			"""
+		)
+
+	def test_runtime_imports_require_executable_modules(self):
+		self.run_compiler_fixture(
+			r"""
+			const files = new Map([
+				["res://tsconfig.json", JSON.stringify({ files: ["main.ts"] })],
+				["res://main.ts", "import type { Value } from './dep.mjs'; export const result: Value = 42;"],
+				["res://dep.mts", "export type Value = number; export const value = 42;"]
+			]);
+			const types = runCompiler(files);
+			assertOk(types);
+			if (types.outputs.length !== 1 || types.outputs[0].code.includes("dep.mjs")) {
+				throw new Error("A type-only import was retained at runtime");
+			}
+			files.set("res://main.ts", "export { value } from './dep.mjs';");
+			const runtime = runCompiler(files);
+			if (runtime.ok || !runtime.diagnostics.some(d => d.file === "res://main.ts" && d.message.includes("res://dep.mts"))) {
+				throw new Error("Unsupported runtime dependency passed: " + JSON.stringify(runtime.diagnostics));
+			}
+			files.set("res://main.ts", "export { value } from './api';");
+			files.set("res://api.d.ts", "export declare const value: number;");
+			const missing = runCompiler(files);
+			if (missing.ok || !missing.diagnostics.some(d => d.file === "res://main.ts" && d.message.includes("api.js"))) {
+				throw new Error("A local declaration was accepted as executable code");
+			}
+			files.set("res://tsconfig.json", JSON.stringify({
+				files: ["main.ts"], compilerOptions: { paths: { "@api": ["./api"] } }
+			}));
+			files.set("res://main.ts", "export { value } from '@api';");
+			const aliased = runCompiler(files);
+			if (aliased.ok || !aliased.diagnostics.some(d => d.file === "res://main.ts" && d.message.includes("api.js"))) {
+				throw new Error("A local declaration alias was accepted as executable code");
+			}
+			files.set("res://api.js", "export const value = 42;");
+			const paired = runCompiler(files);
+			assertOk(paired);
+			if (!paired.outputs[0].code.includes("./api.js")) throw new Error("Missing JS implementation");
+			files.set("res://tsconfig.json", JSON.stringify({
+				files: ["main.ts"], compilerOptions: { paths: { "external-api": ["./shim"] } }
+			}));
+			files.set("res://shim.d.ts", "export declare const value: number;");
+			files.set("res://node_modules/external-api/index.js", "export const value = 42;");
+			files.set("res://main.ts", "export { value } from 'external-api';");
+			const external = runCompiler(files);
+			assertOk(external);
+			if (!external.outputs[0].code.includes("external-api")) throw new Error("A package type shim replaced the package");
+			"""
+		)
+
 	def test_explicit_imports_are_emitted_when_not_discovered_as_roots(self):
 		self.run_compiler_fixture(
 			r"""
 			const files = new Map([
-				["res://tsconfig.json", JSON.stringify({ compilerOptions: { types: [] }, include: ["src/main.ts"] })],
-				["res://src/main.ts", "import { value } from '../ignored/dep'; export const result = value;"],
+				["res://tsconfig.json", JSON.stringify({ extends: "./config/base.json" })],
+				["res://config/base.json", JSON.stringify({
+					compilerOptions: { baseUrl: "..", paths: { "@deps/*": ["ignored/*"] } },
+					include: ["../src/main.ts"]
+				})],
+				["res://src/main.ts", [
+					"import { value } from '@deps/dep';",
+					"export { value as other } from '../ignored/dep';",
+					"export const load = () => import('@deps/dep');",
+					"export const result = value;"
+				].join("\n")],
 				["res://ignored/.gdignore", ""],
 				["res://ignored/dep.ts", "export const value = 42;"]
 			]);
@@ -149,6 +428,10 @@ class TypeScriptCompilerScriptTests(unittest.TestCase):
 			const dependency = result.inputs.find(input => input.path === "res://ignored/dep.ts");
 			if (!dependency || dependency.source !== files.get(dependency.path)) {
 				throw new Error("Explicit dependency is missing from compile inputs");
+			}
+			const main = result.outputs.find(o => o.source === "res://src/main.ts");
+			if (main.code.split("../ignored/dep.js").length !== 4 || result.diagnostics.some(d => d.code === 5101)) {
+				throw new Error("Aliases and relative imports must point at the same emitted dependency");
 			}
 			"""
 		)
@@ -184,8 +467,9 @@ class TypeScriptCompilerScriptTests(unittest.TestCase):
 			r"""
 			const files = new Map([
 				["res://tsconfig.json", JSON.stringify({ extends: "./config/base.json" })],
-				["res://config/base.json", JSON.stringify({ include: ["../src/**/*.ts", "../missing/**/*.ts"], exclude: ["../src/excluded/**"] })],
+				["res://config/base.json", JSON.stringify({ include: ["../src/**/*", "../missing/**/*.ts"], exclude: ["../src/excluded/**"] })],
 				["res://src/main.ts", "export const value = 1;"],
+				["res://src/ignored.tsx", "invalid typescript"],
 				["res://src/ignored/.gdignore", ""],
 				["res://src/ignored/broken.ts", "invalid typescript"],
 				["res://src/nested/project.godot", "config_version=5"],
@@ -194,7 +478,7 @@ class TypeScriptCompilerScriptTests(unittest.TestCase):
 			const entries = new Map([
 				["res://", { files: ["tsconfig.json"], directories: ["config", "src"] }],
 				["res://config", { files: ["base.json"], directories: [] }],
-				["res://src", { files: ["main.ts"], directories: ["excluded", "ignored", "nested"] }],
+				["res://src", { files: ["main.ts", "ignored.tsx"], directories: ["excluded", "ignored", "nested"] }],
 				["res://src/ignored", { files: ["broken.ts"], directories: [] }]
 			]);
 			const directoryEntries = directory => {
@@ -218,45 +502,6 @@ class TypeScriptCompilerScriptTests(unittest.TestCase):
 			result = runCompiler(files, null, directoryEntries);
 			assertOk(result);
 			if (!result.files.includes("res://src/ignored/broken.ts")) throw new Error("Removed ignore marker was not noticed");
-			"""
-		)
-
-	def test_missing_explicit_files_produce_typescript_diagnostics(self):
-		self.run_compiler_fixture(
-			r"""
-			const files = new Map([
-				["res://tsconfig.json", JSON.stringify({ compilerOptions: { types: [] }, files: ["src/main.ts", "src/pending.ts"] })],
-				["res://src/main.ts", "export {};"]
-			]);
-			const roots = runCompiler(files, null, () => ({ files: [], directories: [] }));
-			assertOk(roots);
-			if (JSON.stringify(roots.files) !== JSON.stringify(["res://src/main.ts"])) {
-				throw new Error("Missing file was selected for a native read");
-			}
-			const result = runCompiler(files, new Set(roots.files));
-			if (result.ok || !result.diagnostics.some(diagnostic => diagnostic.code === 6053)) {
-				throw new Error("Missing explicit file did not produce TypeScript's diagnostic");
-			}
-			"""
-		)
-
-	def test_inherited_config_paths_are_rewritten_for_runtime_imports(self):
-		self.run_compiler_fixture(
-			r"""
-			const files = new Map([
-				["res://tsconfig.json", JSON.stringify({ extends: "./config/base.json" })],
-				["res://config/base.json", JSON.stringify({ compilerOptions: {
-					target: "ES2022", types: [], baseUrl: "..", paths: { "@app/*": ["src/*"] }
-				}, include: ["../src/main.ts"] })],
-				["res://src/main.ts", "import { value } from '@app/dep'; export const result = value;"],
-				["res://src/dep.ts", "export const value = 42;"]
-			]);
-			const result = runCompiler(files);
-			assertOk(result);
-			const main = result.outputs.find(output => output.source === "res://src/main.ts");
-			if (!main || main.code.includes("@app/dep") || !main.code.includes("./dep.js")) {
-				throw new Error("Inherited paths alias was not rewritten: " + (main && main.code));
-			}
 			"""
 		)
 
@@ -688,94 +933,6 @@ class TypeScriptCompilerScriptTests(unittest.TestCase):
 			if (JSON.stringify(emitted) !== JSON.stringify(expected)) {
 				throw new Error(`Unexpected outputs: ${JSON.stringify(emitted)}`);
 			}
-			if (result.outputs.some((output) => output.source.includes("ignored"))) {
-				throw new Error("Excluded TypeScript source was emitted");
-			}
-			"""
-		)
-
-	def test_tsx_sources_are_project_roots_and_jsx_specifiers_rewrite_to_js(self):
-		self.run_compiler_fixture(
-			r"""
-			const tsconfig = {
-				compilerOptions: {
-					target: "ES2022",
-					module: "ESNext",
-					moduleResolution: "Bundler",
-					strict: true,
-					types: []
-				},
-				include: ["ui/**/*.tsx"]
-			};
-
-			const virtualFiles = new Map([
-				["res://tsconfig.json", JSON.stringify(tsconfig)],
-				["res://addons/gode/types/globals.d.ts", "export {};\n"],
-				["res://ui/main.tsx", "import { value } from './component.jsx';\nexport const doubled = value * 2;\n"],
-				["res://ui/component.tsx", "export const value = 21;\n"]
-			]);
-
-			const result = runCompiler(virtualFiles);
-			assertOk(result);
-
-			const emitted = result.outputs.map((output) => output.source).sort();
-			const expected = ["res://ui/component.tsx", "res://ui/main.tsx"];
-			if (JSON.stringify(emitted) !== JSON.stringify(expected)) {
-				throw new Error(`Unexpected TSX outputs: ${JSON.stringify(emitted)}`);
-			}
-			const main = result.outputs.find((output) => output.source === "res://ui/main.tsx");
-			if (!main || !main.code.match(/from ['"]\.\/component\.js['"]/)) {
-				throw new Error(`Expected JSX specifier rewritten to JS:\n${main && main.code}`);
-			}
-			if (main.code.includes("./component.jsx")) {
-				throw new Error(`JSX specifier was not rewritten:\n${main.code}`);
-			}
-			"""
-		)
-
-	def test_tsconfig_paths_aliases_are_typechecked_and_rewritten_to_runtime_js(self):
-		self.run_compiler_fixture(
-			r"""
-			const tsconfig = {
-				compilerOptions: {
-					target: "ES2022",
-					module: "ESNext",
-					moduleResolution: "Bundler",
-					strict: true,
-					types: [],
-					baseUrl: ".",
-					paths: {
-						"@app/*": ["src/*"]
-					}
-				},
-				include: ["src/**/*.ts"]
-			};
-
-			const virtualFiles = new Map([
-				["res://tsconfig.json", JSON.stringify(tsconfig)],
-				["res://addons/gode/types/globals.d.ts", "export {};\n"],
-				["res://src/main.ts", "import { value } from '@app/included';\nexport { value as exportedValue } from '@app/included';\nexport async function load() { return (await import('@app/included')).value; }\nexport const doubled = value * 2;\n"],
-				["res://src/included.ts", "export const value = 21;\n"]
-			]);
-
-			const result = runCompiler(virtualFiles);
-			assertOk(result);
-
-			const main = result.outputs.find((output) => output.source === "res://src/main.ts");
-			if (!main) {
-				throw new Error("main.ts was not emitted");
-			}
-			if (main.code.includes("@app/included")) {
-				throw new Error(`Path alias was not rewritten:\n${main.code}`);
-			}
-			const rewrittenStaticImports = [...main.code.matchAll(/from ['"]\.\/included\.js['"]/g)];
-			if (rewrittenStaticImports.length < 2 || !main.code.match(/import\(['"]\.\/included\.js['"]\)/)) {
-				throw new Error(`Expected rewritten relative JS imports:\n${main.code}`);
-			}
-			const deprecatedBaseUrl = result.diagnostics.find((diagnostic) => diagnostic.code === 5101);
-			if (deprecatedBaseUrl) {
-				throw new Error(`baseUrl deprecation was not suppressed: ${deprecatedBaseUrl.message}`);
-			}
 			"""
 		)
 
@@ -919,44 +1076,6 @@ class TypeScriptCompilerScriptTests(unittest.TestCase):
 			}
 			if (!result.diagnostics.some((diagnostic) => diagnostic.code === 2307)) {
 				throw new Error(`Expected TS2307 for hidden package subpath:\n${JSON.stringify(result.diagnostics, null, 2)}`);
-			}
-			"""
-		)
-
-	def test_relative_specifiers_cannot_escape_resource_root(self):
-		self.run_compiler_fixture(
-			r"""
-			const tsconfig = {
-				compilerOptions: {
-					target: "ES2022",
-					module: "ESNext",
-					moduleResolution: "Bundler",
-					strict: true,
-					types: []
-				},
-				include: ["src/**/*.ts"]
-			};
-
-			const virtualFiles = new Map([
-				["res://tsconfig.json", JSON.stringify(tsconfig)],
-				["res://addons/gode/types/globals.d.ts", "export {};\n"],
-				["res://src/main.ts", "import { value } from '../../included';\nexport const doubled = value * 2;\n"],
-				["res://included.ts", "export const value = 21;\n"]
-			]);
-
-			const result = runCompiler(virtualFiles);
-			if (result.ok) {
-				throw new Error("Import escaping res:// root should not compile");
-			}
-			const missingModule = result.diagnostics.find((diagnostic) => {
-				return diagnostic.code === 2307 && diagnostic.message.includes("../../included");
-			});
-			if (!missingModule) {
-				throw new Error(`Expected missing module diagnostic:\n${JSON.stringify(result.diagnostics, null, 2)}`);
-			}
-			const main = result.outputs.find((output) => output.source === "res://src/main.ts");
-			if (main && main.code.includes("../included.js")) {
-				throw new Error(`Escaping import was rewritten:\n${main.code}`);
 			}
 			"""
 		)
