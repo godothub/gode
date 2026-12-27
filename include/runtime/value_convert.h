@@ -17,6 +17,8 @@
 namespace gode {
 extern Napi::Value godot_to_napi(Napi::Env env, godot::Variant variant);
 extern godot::Variant napi_to_godot(Napi::Value value);
+// Only for bridge-owned records containing arrays, plain objects and scalars.
+godot::Variant napi_plain_data_to_godot(Napi::Value value);
 bool read_math_value(Napi::Value value, godot::Variant::Type type, godot::Variant &out);
 Napi::Value godot_int_to_napi(Napi::Env env, int64_t value);
 Napi::Value godot_uint_to_napi(Napi::Env env, uint64_t value);

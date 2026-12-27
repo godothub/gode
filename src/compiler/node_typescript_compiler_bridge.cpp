@@ -85,7 +85,7 @@ godot::Dictionary invoke_typescript_compiler(CompilerOperation operation, const 
 		return make_typescript_compile_failure("TypeScript compiler threw an exception.");
 	}
 
-	godot::Variant converted = napi_to_godot(result_value);
+	godot::Variant converted = napi_plain_data_to_godot(result_value);
 	if (log_and_clear_pending_js_exception(napi_environment, "NodeRuntime TypeScript result conversion")) {
 		return make_typescript_compile_failure("Failed to convert TypeScript compiler result.");
 	}

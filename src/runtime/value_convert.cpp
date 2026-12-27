@@ -221,6 +221,7 @@ uint64_t napi_to_godot_uint64(Napi::Value value) {
 	return static_cast<uint64_t>(number);
 }
 
+template <godot::Variant (*convert)(Napi::Value)>
 static godot::Dictionary object_to_dictionary(const Napi::Object &obj) {
 	godot::Dictionary dict;
 	Napi::Array property_names = obj.GetPropertyNames();
@@ -233,7 +234,7 @@ static godot::Dictionary object_to_dictionary(const Napi::Object &obj) {
 		if (obj.Env().IsExceptionPending()) {
 			return dict;
 		}
-		godot::Variant godot_value = napi_to_godot(val);
+		godot::Variant godot_value = convert(val);
 		if (obj.Env().IsExceptionPending()) {
 			return dict;
 		}
@@ -243,16 +244,29 @@ static godot::Dictionary object_to_dictionary(const Napi::Object &obj) {
 	return dict;
 }
 
-godot::Array js_array_to_godot_array(const Napi::Array &js_array) {
+template <godot::Variant (*convert)(Napi::Value)>
+static godot::Array convert_js_array(const Napi::Array &js_array) {
 	godot::Array array;
 	const uint32_t length = js_array.Length();
 	for (uint32_t i = 0; i < length; i++) {
-		array.append(napi_to_godot(js_array.Get(i)));
+		array.append(convert(js_array.Get(i)));
 		if (js_array.Env().IsExceptionPending()) {
 			return array;
 		}
 	}
 	return array;
+}
+
+godot::Array js_array_to_godot_array(const Napi::Array &js_array) {
+	return convert_js_array<napi_to_godot>(js_array);
+}
+
+godot::Variant napi_plain_data_to_godot(Napi::Value value) {
+	// Compiler diagnostics, file probes and module records never contain
+	// wrapped engine objects. Avoid testing each record against every binding.
+	if (value.IsArray()) return convert_js_array<napi_plain_data_to_godot>(value.As<Napi::Array>());
+	if (value.IsObject()) return object_to_dictionary<napi_plain_data_to_godot>(value.As<Napi::Object>());
+	return napi_to_godot(value);
 }
 
 void sync_godot_array_to_js_array(Napi::Env env, const Napi::Value &target, const godot::Array &array) {
@@ -894,7 +908,7 @@ godot::Variant napi_to_godot(Napi::Value value) {
 			return js_map_to_godot_dictionary(obj);
 		}
 
-		return object_to_dictionary(obj);
+		return object_to_dictionary<napi_to_godot>(obj);
 	} else {
 		return godot::Variant();
 	}
