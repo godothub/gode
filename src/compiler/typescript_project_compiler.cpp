@@ -565,7 +565,10 @@ Dictionary compile_typescript_source(const String &p_source_path, bool p_force) 
 	if (bool(result.get("ok", false))) {
 		const Array outputs = result["outputs"];
 		for (const Dictionary &output : outputs) {
-			if (output["source"] == source_path) return result;
+			// C++20 can reverse a mixed Variant/String comparison and select
+			// Godot's String vs Nil operator. Compare the two paths as strings.
+			const String emitted_source = output["source"];
+			if (emitted_source == source_path) return result;
 		}
 		append_error_diagnostic(result, String("Source was not emitted by the active TypeScript project: ") + source_path);
 	}

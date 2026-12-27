@@ -60,6 +60,9 @@ export default class Root extends Node2D {
 		print(result.get("diagnostics", []))
 		return
 	check(compile_project().get("cached", false), "Root scripts did not use the compilation cache")
+	var script_result: Dictionary = ClassDB.class_call_static(COMPILER, &"compile_script", "res://Node2d.ts", false)
+	check(script_result.get("ok", false) and script_result.get("path") == "res://.gode/build/typescript/Node2d.js",
+		"Script lookup missed the emitted root file: %s" % [script_result.get("diagnostics", [])])
 	check(FileAccess.file_exists("res://.gode/build/typescript/Node2d.js"), "Missing root script output")
 	var script: Script = load("res://Node2d.ts")
 	var loadable := ResourceLoader.get_recognized_extensions_for_type(script.get_class())
@@ -106,6 +109,8 @@ export default class Entry extends Node { read_value() { return value + offset; 
 	check(result.get("ok", false) and not result.get("cached", true), "Adding the missing JavaScript did not restore compilation")
 	if not result.get("ok", false):
 		return
+	var excluded: Dictionary = ClassDB.class_call_static(COMPILER, &"compile_script", "res://src/types.ts", false)
+	check(not excluded.get("ok", true), "Script lookup accepted a file outside the project outputs")
 	var node := Node.new()
 	node.set_script(load("res://src/entry.ts"))
 	check(node.has_method("read_value") and node.call("read_value") == 42, "Runtime import differed from type checking")

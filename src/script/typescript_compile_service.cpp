@@ -197,8 +197,9 @@ bool ensure_from_editor_compiler(const String &source_path, String *r_compiled_p
 	}
 
 	// compile_script already checked that this source was emitted.
-	const String compiled_path = typescript_output_path(source_path);
-	if (result.get("source", String()) != source_path || result.get("path", String()) != compiled_path) {
+	const String compiled_source = result.get("source", String());
+	const String compiled_path = result.get("path", String());
+	if (compiled_source != source_path || compiled_path != typescript_output_path(source_path)) {
 		UtilityFunctions::printerr("[Gode TypeScript] Invalid compiler output for ", source_path);
 		if (r_retryable_failure) *r_retryable_failure = false;
 		return false;
