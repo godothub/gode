@@ -22,11 +22,16 @@ class GodotSmokeRunnerTests(unittest.TestCase):
 				'ERROR: Condition "ret != noErr" is true. Returning: ""',
 				"   at: get_system_ca_certificates (platform/macos/os_macos.mm:1035)",
 				"ERROR: Script failed before running the test.",
+				"SCRIPT ERROR: Invalid call.",
+				"[GodeTest] all tests passed",
 			]
 		)
 
 		self.assertEqual(3, len(run_godot_smoke.leak_lines(output)))
-		self.assertEqual(["ERROR: Script failed before running the test."], run_godot_smoke.non_leak_error_lines(output))
+		self.assertEqual(
+			["ERROR: Script failed before running the test.", "SCRIPT ERROR: Invalid call."],
+			run_godot_smoke.non_leak_error_lines(output),
+		)
 
 	def test_timeout_output_is_normalized_from_bytes(self):
 		self.assertEqual(

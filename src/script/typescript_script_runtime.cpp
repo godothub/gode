@@ -242,15 +242,7 @@ bool TypeScriptScript::_can_instantiate() const {
 }
 
 Ref<Script> TypeScriptScript::_get_base_script() const {
-	compile();
-	if (base_script_path.is_empty() || base_script_path == get_path()) {
-		return Ref<Script>();
-	}
-	Ref<Resource> resource = ResourceLoader::get_singleton()->load(base_script_path);
-	if (resource.is_null()) {
-		return Ref<Script>();
-	}
-	return Ref<Script>(resource);
+	return compile() ? Ref<Script>(imported_base) : Ref<Script>();
 }
 
 StringName TypeScriptScript::_get_global_name() const {
@@ -259,20 +251,9 @@ StringName TypeScriptScript::_get_global_name() const {
 }
 
 bool TypeScriptScript::_inherits_script(const Ref<Script> &p_script) const {
-	compile();
-	Ref<TypeScriptScript> base_script = Ref(p_script);
-	if (base_script.is_valid() && base_script->class_name == base_class_name) {
-		return true;
-	}
-	Ref<Script> direct_base = _get_base_script();
-	if (direct_base.is_valid()) {
-		if (direct_base == p_script) {
-			return true;
-		}
-		Ref<TypeScriptScript> direct_base_ts = direct_base;
-		if (direct_base_ts.is_valid() && direct_base_ts->_inherits_script(p_script)) {
-			return true;
-		}
+	if (p_script.is_null() || !compile()) return false;
+	for (auto *base = imported_base.ptr(); base; base = base->imported_base.ptr()) {
+		if (base == p_script.ptr()) return true;
 	}
 	return false;
 }
@@ -518,7 +499,6 @@ Error TypeScriptScript::reload_batch(const Array &p_scripts, bool p_keep_state, 
 			save(s.global_class_name);
 			save(s.class_name);
 			save(s.base_class_name);
-			save(s.base_script_path);
 			save(s.imported_base);
 			save(s.methods);
 			save(s.static_methods);

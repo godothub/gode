@@ -32,6 +32,94 @@ func has_error(result: Dictionary, code: int) -> bool:
 			return true
 	return false
 
+func verify_root_scripts() -> void:
+	# Use the default project config, like a new scene with scripts next to project.godot.
+	for method in [&"get_compiled_path", &"get_exported_path"]:
+		var output: String = ClassDB.class_call_static(COMPILER, method, "res://Node2d.ts")
+		check(output == "res://.gode/build/typescript/Node2d.js", "Unexpected root output: " + output)
+		for invalid in ["user://Node2d.ts", "res://../Node2d.ts", "res://Node2d.d.ts", "res://Node2d.tsx"]:
+			var rejected: String = ClassDB.class_call_static(COMPILER, method, invalid)
+			check(rejected.is_empty(), "Invalid script has an output: " + invalid)
+	write_file("res://SpinSprite.ts", """import { Sprite2D } from "godot";
+export const speed = 42;
+export default class SpinSprite extends Sprite2D {
+    spin() { this.rotation += 1; }
+}""")
+	write_file("res://Node2d.ts", """import { Node2D } from "godot";
+import { speed } from "./SpinSprite.ts";
+export default class Root extends Node2D {
+    count = 0;
+    step() { return speed + ++this.count; }
+}""")
+	var dependencies := ResourceLoader.get_dependencies("res://Node2d.ts")
+	check(dependencies.has("res://SpinSprite.ts"), "Root dependency was not found before compilation")
+	check(not FileAccess.file_exists("res://.gode/build/typescript/Node2d.js"), "Dependency scan compiled the project")
+	var result := compile_project()
+	check(result.get("ok", false), "Root scripts failed to compile with the default config")
+	if not result.get("ok", false):
+		print(result.get("diagnostics", []))
+		return
+	check(compile_project().get("cached", false), "Root scripts did not use the compilation cache")
+	check(FileAccess.file_exists("res://.gode/build/typescript/Node2d.js"), "Missing root script output")
+	var script: Script = load("res://Node2d.ts")
+	var loadable := ResourceLoader.get_recognized_extensions_for_type(script.get_class())
+	var savable := ResourceSaver.get_recognized_extensions(script)
+	check(loadable.has("ts") and not loadable.has("tsx"), "Unexpected TypeScript loader extensions")
+	check(savable.has("ts") and not savable.has("tsx"), "Unexpected TypeScript saver extensions")
+	check(script == load("res://Node2d.ts"), "Loading the same resource lost script identity")
+	var node := Node2D.new()
+	var sprite := Sprite2D.new()
+	node.add_child(sprite)
+	node.set_script(script)
+	sprite.set_script(load("res://SpinSprite.ts"))
+	check(node.has_method("step") and sprite.has_method("spin"), "Root scripts did not attach")
+	if node.has_method("step") and sprite.has_method("spin"):
+		sprite.call("spin")
+		check(sprite.rotation == 1.0 and node.call("step") == 43, "Wrong root module or native binding")
+		var code := FileAccess.get_file_as_string("res://SpinSprite.ts")
+		write_file("res://SpinSprite.ts", code.replace("speed = 42", "speed = 50"))
+		check(script.reload(true) == OK and node.call("step") == 52, "Root dependency reload lost live state")
+	node.free()
+
+func verify_root_dirs() -> void:
+	write_file("res://tsconfig.json", JSON.stringify({
+		"compilerOptions": {"types": [], "skipLibCheck": true, "rootDirs": ["src", "generated"], "paths": {"@offset": ["./offset"]}},
+		"files": ["src/entry.ts"],
+	}))
+	write_file("res://src/entry.ts", """import { Node } from "godot";
+import { value } from "./dep";
+import { offset } from "@offset";
+export default class Entry extends Node { read_value() { return value + offset; } }""")
+	write_file("res://offset.d.ts", "export declare const offset: number;")
+	write_file("res://generated/dep.ts", "export const value = 41;")
+	# A directory named like a candidate source is still a failed file lookup.
+	write_file("res://src/dep.d.ts/placeholder", "")
+	check(not compile_project().get("ok", true), "A declaration without a JavaScript implementation compiled")
+	write_file("res://offset.js", "export const offset = 1;")
+	var dependencies := ResourceLoader.get_dependencies("res://src/entry.ts")
+	check(dependencies.has("res://generated/dep.ts") and dependencies.has("res://offset.js"),
+		"ResourceLoader missed a runtime dependency: %s" % [dependencies])
+	write_file("res://src/types.ts", "import type { offset } from '@offset'; export type Offset = typeof offset;")
+	check(not ResourceLoader.get_dependencies("res://src/types.ts").has("res://offset.js"),
+		"A type-only import added a JavaScript dependency")
+	var result := compile_project()
+	check(result.get("ok", false) and not result.get("cached", true), "Adding the missing JavaScript did not restore compilation")
+	if not result.get("ok", false):
+		return
+	var node := Node.new()
+	node.set_script(load("res://src/entry.ts"))
+	check(node.has_method("read_value") and node.call("read_value") == 42, "Runtime import differed from type checking")
+	node.free()
+	check(compile_project().get("cached", false), "rootDirs broke the compilation cache")
+	write_file("res://src/dep.ts", "export const value = 6;")
+	result = compile_project()
+	check(result.get("ok", false) and not result.get("cached", true), "A new local module did not invalidate rootDirs")
+	var local := Node.new()
+	local.set_script(load("res://src/entry.ts"))
+	check(local.has_method("read_value") and local.call("read_value") == 7, "New local dependency did not take precedence")
+	local.free()
+	check(not FileAccess.file_exists("res://.gode/build/typescript/generated/dep.js"), "Obsolete rootDirs output remained")
+
 func verify_module_reuse() -> void:
 	var folder := "res://scripts/module_reuse/"
 	write_file(folder + "value.ts", "export const value = 101;")
@@ -216,14 +304,34 @@ interface Details { enabled: boolean }
 """ + common + """    @Export() left: Options = {hand: 'new', nested: {enabled: true}};
     @Export() changed: string = 'default';
 }"""
+	var leaf_path := folder + "leaf.ts"
 	write_file(folder + "base.ts", flat)
-	write_file(folder + "middle.ts", "import Base from './base';\n" + annotation + "export default class Middle extends Base {}")
-	write_file(folder + "leaf.ts", "import Middle from './middle';\n" + annotation + "export default class Leaf extends Middle { @Export() own: number = 7; @Export() Options: string = 'member'; }")
-	config([folder.trim_prefix("res://") + "*.ts"])
-	var leaf: Script = load(folder + "leaf.ts")
+	if tool:
+		# Godot needs the actual parent for properties and reload, but the
+		# dependency list should keep the module imported by the source.
+		var relative := folder.trim_prefix("res://")
+		write_file("res://tsconfig.json", JSON.stringify({
+			"compilerOptions": {"paths": {"@base": ["./" + relative + "barrel.ts"]},
+				"rootDirs": [relative + "src", relative + "generated"]},
+			"files": [relative + "src/leaf.ts"],
+		}))
+		write_file(folder + "barrel.ts", "export {default} from '" + folder + "base';")
+		write_file(folder + "generated/middle.ts", "import Base from '@base';\n@Tool\nexport default class Middle extends Base {}")
+		leaf_path = folder + "src/leaf.ts"
+		check(ResourceLoader.get_dependencies(folder + "generated/middle.ts").has(folder + "barrel.ts"),
+			"Alias dependency did not point to the re-export")
+	else:
+		config([folder.trim_prefix("res://") + "*.ts"])
+		write_file(folder + "middle.ts", "import Base from './base';\nexport default class Middle extends Base {}")
+	write_file(leaf_path, "import Middle from './middle';\n" + annotation + "export default class Leaf extends Middle { @Export() own: number = 7; @Export() Options: string = 'member'; }")
+	var leaf: Script = load(leaf_path)
 	var base: Script = load(folder + "base.ts")
+	var middle := leaf.get_base_script()
+	check(leaf.get_instance_base_type() == &"Node", "Wrong native base type for inherited script")
+	check(middle != null and middle.get_base_script() == base, "Wrong parent through imported module")
 	var node := Node.new()
 	node.set_script(leaf)
+	check(is_instance_of(node, base), "Instance did not inherit its grandparent script")
 	node.set("Options", "retained")
 	node.set("kept", 13)
 	node.set("changed", 42)
@@ -263,7 +371,16 @@ interface Details { enabled: boolean }
 	node.free()
 
 func run_tests() -> void:
+	var classes := {}
+	for entry in ProjectSettings.get_global_class_list():
+		classes[entry["class"]] = entry
+	check(not FileAccess.file_exists("res://.gode/build/typescript/child.js"), "Global class scan compiled the project")
+	var parent: Dictionary = classes.get(&"GlobalBase", {})
+	check(parent.get("base") == &"Node2D" and not parent.get("is_tool", true), "Wrong native base or tool annotation")
+	var child: Dictionary = classes.get(&"GlobalChild", {})
+	check(child.get("base") == &"GlobalBase" and child.get("is_tool", false), "Editor lost the global parent or tool annotation")
 	write_file("res://.gdignore", "")
+	verify_root_scripts()
 	write_file("res://scripts/main.ts", "export const value = 1;")
 	write_file("res://ignored/.gdignore", "")
 	write_file("res://ignored/broken.ts", "invalid typescript")
@@ -373,6 +490,7 @@ func run_tests() -> void:
 	result = compile_project()
 	check(result.get("ok", false) and not result.get("cached", false), "Changed package declarations did not invalidate the cache")
 
+	verify_root_dirs()
 	verify_module_reuse()
 	verify_live_identity()
 	verify_reload_failure()

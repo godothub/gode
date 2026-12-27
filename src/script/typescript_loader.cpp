@@ -1,10 +1,11 @@
 #include <godot_cpp/variant/utility_functions.hpp>
 #include "script/typescript_loader.h"
+#include "script/typescript_path.h"
 #include "godot_cpp/classes/resource_uid.hpp"
 #include "script/typescript_script.h"
+#include "script/typescript_compile_service.h"
 #include <tree_sitter/api.h>
 #include <godot_cpp/classes/file_access.hpp>
-#include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/classes/resource_loader.hpp>
 #include <godot_cpp/core/object.hpp>
 #include <godot_cpp/templates/hash_map.hpp>
@@ -28,27 +29,6 @@ namespace {
 bool should_cache_loaded_script(int32_t p_cache_mode) {
 	return p_cache_mode != ResourceLoader::CacheMode::CACHE_MODE_IGNORE &&
 			p_cache_mode != ResourceLoader::CacheMode::CACHE_MODE_IGNORE_DEEP;
-}
-
-bool is_typescript_script_path(const String &path) {
-	const String lower = path.to_lower();
-	return (lower.ends_with(".ts") || lower.ends_with(".tsx")) && !lower.ends_with(".d.ts");
-}
-
-String normalize_load_path(const String &p_path, const String &p_original_path) {
-	String path = p_path.is_empty() ? p_original_path : p_path;
-	path = path.replace("\\", "/").simplify_path();
-	if (path.begins_with("res://")) {
-		return path;
-	}
-
-	ProjectSettings *project_settings = ProjectSettings::get_singleton();
-	if (!project_settings) {
-		return path;
-	}
-
-	String localized = project_settings->localize_path(path).replace("\\", "/").simplify_path();
-	return localized.begins_with("res://") ? localized : path;
 }
 
 std::string node_text(const std::string &source, TSNode node) {
@@ -75,121 +55,11 @@ std::string ascii_lowercase(std::string text) {
 	return text;
 }
 
-bool is_relative_module_specifier(const std::string &specifier) {
-	return specifier.find("./") == 0 || specifier.find("../") == 0;
-}
-
-String existing_source_candidate(const String &path, bool include_dts) {
-	const String lower = path.to_lower();
-	if (lower.ends_with(".d.ts")) {
-		return include_dts && FileAccess::file_exists(path) ? path : String();
-	}
-	if ((lower.ends_with(".ts") || lower.ends_with(".tsx")) && FileAccess::file_exists(path)) {
-		return path;
-	}
-	return String();
-}
-
-String first_existing_source_candidate(const String &base, bool include_dts) {
-	const String lower = base.to_lower();
-	if (lower.ends_with(".d.ts") || lower.ends_with(".ts") || lower.ends_with(".tsx")) {
-		return existing_source_candidate(base, include_dts);
-	}
-
-	if (lower.ends_with(".jsx")) {
-		const String stem = base.substr(0, base.length() - 4);
-		String candidate = existing_source_candidate(stem + String(".tsx"), include_dts);
-		if (!candidate.is_empty()) {
-			return candidate;
-		}
-		candidate = existing_source_candidate(stem + String(".ts"), include_dts);
-		if (!candidate.is_empty()) {
-			return candidate;
-		}
-		if (include_dts) {
-			candidate = existing_source_candidate(stem + String(".d.ts"), include_dts);
-			if (!candidate.is_empty()) {
-				return candidate;
-			}
-		}
-		return FileAccess::file_exists(base) ? base : String();
-	}
-
-	for (const char *extension : { ".js", ".mjs", ".cjs" }) {
-		if (!lower.ends_with(extension)) {
-			continue;
-		}
-		const String stem = base.substr(0, base.length() - String(extension).length());
-		String candidate = existing_source_candidate(stem + String(".ts"), include_dts);
-		if (!candidate.is_empty()) {
-			return candidate;
-		}
-		candidate = existing_source_candidate(stem + String(".tsx"), include_dts);
-		if (!candidate.is_empty()) {
-			return candidate;
-		}
-		if (include_dts) {
-			candidate = existing_source_candidate(stem + String(".d.ts"), include_dts);
-			if (!candidate.is_empty()) {
-				return candidate;
-			}
-		}
-		return FileAccess::file_exists(base) ? base : String();
-	}
-
-	for (const String &candidate : { base + String(".ts"), base + String(".tsx") }) {
-		String resolved = existing_source_candidate(candidate, include_dts);
-		if (!resolved.is_empty()) {
-			return resolved;
-		}
-	}
-	if (include_dts) {
-		String resolved = existing_source_candidate(base + String(".d.ts"), include_dts);
-		if (!resolved.is_empty()) {
-			return resolved;
-		}
-	}
-	for (const String &candidate : { base.path_join("index.ts"), base.path_join("index.tsx") }) {
-		String resolved = existing_source_candidate(candidate, include_dts);
-		if (!resolved.is_empty()) {
-			return resolved;
-		}
-	}
-	if (include_dts) {
-		return existing_source_candidate(base.path_join("index.d.ts"), include_dts);
-	}
-	if (FileAccess::file_exists(base)) {
-		return base;
-	}
-	return String();
-}
-
-String resolve_imported_typescript_path(const String &file_path, const std::string &import_path, bool include_dts) {
-	if (!is_relative_module_specifier(import_path)) {
-		return String();
-	}
-	const String base = file_path.get_base_dir().path_join(String(import_path.c_str())).replace("\\", "/").simplify_path();
-	return first_existing_source_candidate(base, include_dts);
-}
-
-void append_resolved_dependency(
-		const String &file_path,
-		const std::string &specifier,
-		bool include_dts,
-		HashSet<String> &seen,
-		PackedStringArray &dependencies) {
-	String resolved = resolve_imported_typescript_path(file_path, specifier, include_dts);
-	if (resolved.is_empty() || seen.has(resolved)) {
-		return;
-	}
-	seen.insert(resolved);
-	dependencies.push_back(resolved);
-}
-
 struct ImportSpecifierOccurrence {
 	std::string specifier;
 	uint32_t start = 0;
 	uint32_t end = 0;
+	bool type_only = false;
 };
 
 bool import_specifier_from_literal_node(TSNode node, const std::string &source, ImportSpecifierOccurrence &r_occurrence) {
@@ -217,18 +87,6 @@ bool import_specifier_from_literal_node(TSNode node, const std::string &source, 
 	r_occurrence.end = ts_node_end_byte(node) - 1;
 	r_occurrence.specifier = text.substr(1, text.size() - 2);
 	return true;
-}
-
-bool find_first_string_literal(TSNode node, const std::string &source, ImportSpecifierOccurrence &r_occurrence) {
-	if (import_specifier_from_literal_node(node, source, r_occurrence)) {
-		return true;
-	}
-	for (uint32_t i = 0; i < ts_node_child_count(node); i++) {
-		if (find_first_string_literal(ts_node_child(node, i), source, r_occurrence)) {
-			return true;
-		}
-	}
-	return false;
 }
 
 TSNode unwrap_import_specifier_expression(TSNode node) {
@@ -284,6 +142,12 @@ void collect_dependency_specifier_occurrences(TSNode node, const std::string &so
 		if (!ts_node_is_null(source_node)) {
 			ImportSpecifierOccurrence occurrence;
 			if (import_specifier_from_literal_node(source_node, source, occurrence)) {
+				for (uint32_t i = 0; i < ts_node_child_count(node); ++i) {
+					if (strcmp(ts_node_type(ts_node_child(node, i)), "type") == 0) {
+						occurrence.type_only = true;
+						break;
+					}
+				}
 				occurrences.push_back(occurrence);
 			}
 		}
@@ -302,13 +166,22 @@ void collect_dependency_specifier_occurrences(TSNode node, const std::string &so
 	}
 }
 
-void collect_dependency_specifiers(TSNode node, const std::string &source, std::vector<std::string> &specifiers) {
-	std::vector<ImportSpecifierOccurrence> occurrences;
-	collect_dependency_specifier_occurrences(node, source, occurrences);
-	specifiers.reserve(specifiers.size() + occurrences.size());
-	for (const ImportSpecifierOccurrence &occurrence : occurrences) {
-		specifiers.push_back(occurrence.specifier);
+Dictionary resolve_dependencies(const String &path, const std::vector<ImportSpecifierOccurrence> &occurrences) {
+	Array specifiers;
+	for (const auto &occurrence : occurrences) {
+		specifiers.append(String::utf8(occurrence.specifier.c_str()));
 	}
+	return typescript_source_imports(path, specifiers);
+}
+
+// The compiler keeps declaration paths for property metadata. Godot also
+// needs the JavaScript implementation when listing or moving dependencies.
+String declaration_implementation(const String &path) {
+	const String lower = path.to_lower();
+	if (lower.ends_with(".d.ts")) return path.substr(0, path.length() - 5) + ".js";
+	if (lower.ends_with(".d.mts")) return path.substr(0, path.length() - 6) + ".mjs";
+	if (lower.ends_with(".d.cts")) return path.substr(0, path.length() - 6) + ".cjs";
+	return String();
 }
 
 String class_name_from_class_node(TSNode class_node, const std::string &source);
@@ -535,22 +408,6 @@ void collect_godot_imported_classes(TSNode root_node, const std::string &source,
 	}
 }
 
-bool is_emittable_typescript_source(const String &path) {
-	const String lower = path.to_lower();
-	return !lower.ends_with(".d.ts") && (lower.ends_with(".ts") || lower.ends_with(".tsx"));
-}
-
-String source_to_runtime_output_path(const String &path) {
-	const String lower = path.to_lower();
-	if (lower.ends_with(".tsx")) {
-		return path.substr(0, path.length() - 4) + String(".js");
-	}
-	if (!lower.ends_with(".d.ts") && lower.ends_with(".ts")) {
-		return path.substr(0, path.length() - 3) + String(".js");
-	}
-	return path;
-}
-
 std::string resource_path_body(const String &path) {
 	String normalized = path.replace("\\", "/").simplify_path();
 	if (normalized.begins_with("res://")) {
@@ -615,7 +472,7 @@ std::string relative_module_path(const String &from_source_path, const String &t
 	if (relative.empty()) {
 		relative = ".";
 	}
-	if (relative[0] != '.') {
+	if (relative != "." && relative != ".." && relative.find("../") != 0) {
 		relative = "./" + relative;
 	}
 	return relative;
@@ -632,9 +489,6 @@ String remove_typescript_extension(const String &path) {
 	if (lower.ends_with(".d.ts")) {
 		return path.substr(0, path.length() - 5);
 	}
-	if (lower.ends_with(".tsx")) {
-		return path.substr(0, path.length() - 4);
-	}
 	if (lower.ends_with(".ts")) {
 		return path.substr(0, path.length() - 3);
 	}
@@ -643,12 +497,11 @@ String remove_typescript_extension(const String &path) {
 
 String target_path_for_specifier_style(const String &target_path, const std::string &original_specifier) {
 	const std::string lower_specifier = ascii_lowercase(original_specifier);
-	if (is_emittable_typescript_source(target_path) &&
+	if (is_typescript_source_path(target_path) &&
 			(ascii_ends_with(lower_specifier, ".js") ||
-					ascii_ends_with(lower_specifier, ".jsx") ||
 					ascii_ends_with(lower_specifier, ".mjs") ||
 					ascii_ends_with(lower_specifier, ".cjs"))) {
-		return source_to_runtime_output_path(target_path);
+		return target_path.get_basename() + ".js";
 	}
 	if (!has_explicit_module_extension(original_specifier)) {
 		return remove_typescript_extension(target_path);
@@ -661,8 +514,8 @@ HashMap<String, String> normalized_rename_map(const Dictionary &renames) {
 	Array keys = renames.keys();
 	for (int64_t i = 0; i < keys.size(); i++) {
 		const Variant &key = keys[i];
-		const String old_path = normalize_load_path(String(key), String());
-		const String new_path = normalize_load_path(String(renames[key]), String());
+		const String old_path = normalize_project_path(String(key));
+		const String new_path = normalize_project_path(String(renames[key]));
 		if (old_path.is_empty() || new_path.is_empty()) {
 			continue;
 		}
@@ -715,14 +568,11 @@ void TypeScriptLoader::reload_cached_scripts() {
 }
 
 PackedStringArray TypeScriptLoader::_get_recognized_extensions() const {
-	PackedStringArray arr;
-	arr.push_back(String("ts"));
-	arr.push_back(String("tsx"));
-	return arr;
+	return typescript_script_extensions();
 }
 
 bool TypeScriptLoader::_recognize_path(const String &p_path, const StringName &p_type) const {
-	return is_typescript_script_path(p_path);
+	return is_typescript_source_path(p_path);
 }
 
 bool TypeScriptLoader::_handles_type(const StringName &p_type) const {
@@ -730,17 +580,17 @@ bool TypeScriptLoader::_handles_type(const StringName &p_type) const {
 }
 
 String TypeScriptLoader::_get_resource_type(const String &p_path) const {
-	if (is_typescript_script_path(p_path)) {
+	if (is_typescript_source_path(p_path)) {
 		return String(TypeScriptScript::get_class_static());
 	}
 	return String();
 }
 
 String TypeScriptLoader::_get_resource_script_class(const String &p_path) const {
-	if (!is_typescript_script_path(p_path)) {
+	if (!is_typescript_source_path(p_path)) {
 		return String();
 	}
-	const String path = normalize_load_path(p_path, String());
+	const String path = normalize_project_path(p_path);
 	String source_string = FileAccess::get_file_as_string(path);
 	if (FileAccess::get_open_error() != OK) {
 		return String();
@@ -773,10 +623,10 @@ int64_t TypeScriptLoader::_get_resource_uid(const String &p_path) const {
 
 PackedStringArray TypeScriptLoader::_get_dependencies(const String &p_path, bool p_add_types) const {
 	PackedStringArray dependencies;
-	if (!is_typescript_script_path(p_path)) {
+	if (!is_typescript_source_path(p_path)) {
 		return dependencies;
 	}
-	const String path = normalize_load_path(p_path, String());
+	const String path = normalize_project_path(p_path);
 	String source_string = FileAccess::get_file_as_string(path);
 	if (FileAccess::get_open_error() != OK) {
 		return dependencies;
@@ -797,13 +647,21 @@ PackedStringArray TypeScriptLoader::_get_dependencies(const String &p_path, bool
 		return dependencies;
 	}
 
-	std::vector<std::string> specifiers;
-	TSNode root_node = ts_tree_root_node(tree);
-	collect_dependency_specifiers(root_node, source, specifiers);
-
+	std::vector<ImportSpecifierOccurrence> occurrences;
+	collect_dependency_specifier_occurrences(ts_tree_root_node(tree), source, occurrences);
+	const Dictionary imports = resolve_dependencies(path, occurrences);
 	HashSet<String> seen;
-	for (const std::string &specifier : specifiers) {
-		append_resolved_dependency(path, specifier, p_add_types, seen, dependencies);
+	auto append = [&](const String &dependency) {
+		if (!dependency.is_empty() && !seen.has(dependency)) {
+			seen.insert(dependency);
+			dependencies.push_back(dependency);
+		}
+	};
+	for (const auto &occurrence : occurrences) {
+		const String resolved = imports.get(String::utf8(occurrence.specifier.c_str()), String());
+		const String implementation = declaration_implementation(resolved);
+		if (implementation.is_empty() || p_add_types) append(resolved);
+		if (!occurrence.type_only && !implementation.is_empty() && FileAccess::file_exists(implementation)) append(implementation);
 	}
 
 	ts_tree_delete(tree);
@@ -812,11 +670,11 @@ PackedStringArray TypeScriptLoader::_get_dependencies(const String &p_path, bool
 }
 
 Error TypeScriptLoader::_rename_dependencies(const String &p_path, const Dictionary &p_renames) const {
-	if (!is_typescript_script_path(p_path) || p_renames.is_empty()) {
+	if (!is_typescript_source_path(p_path) || p_renames.is_empty()) {
 		return Error::OK;
 	}
 
-	const String path = normalize_load_path(p_path, String());
+	const String path = normalize_project_path(p_path);
 	String source_string = FileAccess::get_file_as_string(path);
 	if (FileAccess::get_open_error() != OK) {
 		return Error::ERR_CANT_OPEN;
@@ -846,19 +704,18 @@ Error TypeScriptLoader::_rename_dependencies(const String &p_path, const Diction
 	TSNode root_node = ts_tree_root_node(tree);
 	collect_dependency_specifier_occurrences(root_node, source, occurrences);
 
+	const Dictionary imports = resolve_dependencies(path, occurrences);
 	std::vector<std::pair<ImportSpecifierOccurrence, std::string>> replacements;
 	for (const ImportSpecifierOccurrence &occurrence : occurrences) {
-		if (!is_relative_module_specifier(occurrence.specifier)) {
-			continue;
-		}
-
-		const String resolved = resolve_imported_typescript_path(path, occurrence.specifier, true);
+		String resolved = imports.get(String::utf8(occurrence.specifier.c_str()), String());
+		if (!occurrence.type_only && !renames.has(resolved)) resolved = declaration_implementation(resolved);
 		if (resolved.is_empty() || !renames.has(resolved)) {
 			continue;
 		}
 
 		const String target_path = target_path_for_specifier_style(renames[resolved], occurrence.specifier);
-		std::string replacement = relative_module_path(path, target_path);
+		std::string replacement = occurrence.specifier.find("res://") == 0 ?
+				target_path.utf8().get_data() : relative_module_path(path, target_path);
 		if (replacement != occurrence.specifier) {
 			replacements.push_back({ occurrence, replacement });
 		}
@@ -892,10 +749,10 @@ bool TypeScriptLoader::_exists(const String &p_path) const {
 
 PackedStringArray TypeScriptLoader::_get_classes_used(const String &p_path) const {
 	PackedStringArray classes;
-	if (!is_typescript_script_path(p_path)) {
+	if (!is_typescript_source_path(p_path)) {
 		return classes;
 	}
-	const String path = normalize_load_path(p_path, String());
+	const String path = normalize_project_path(p_path);
 	String source_string = FileAccess::get_file_as_string(path);
 	if (FileAccess::get_open_error() != OK) {
 		return classes;
@@ -927,9 +784,12 @@ PackedStringArray TypeScriptLoader::_get_classes_used(const String &p_path) cons
 }
 
 Variant TypeScriptLoader::_load(const String &p_path, const String &p_original_path, bool p_use_sub_threads, int32_t p_cache_mode) const {
-	String load_path = normalize_load_path(p_path, p_original_path);
+	String load_path;
+	if (!normalize_typescript_source_path(p_path.is_empty() ? p_original_path : p_path, load_path)) {
+		return Error::ERR_FILE_UNRECOGNIZED;
+	}
 	String read_path = p_original_path.is_empty() ? load_path : p_original_path;
-	if (!is_typescript_script_path(load_path) || !is_typescript_script_path(read_path)) {
+	if (!is_typescript_source_path(read_path) || typescript_path_has_parent(read_path)) {
 		return Error::ERR_FILE_UNRECOGNIZED;
 	}
 	StringName cache_key(load_path);

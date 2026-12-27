@@ -44,7 +44,7 @@ Napi::Value read_project_directory(const Napi::CallbackInfo &info) {
 	return godot_to_napi(info.Env(), entries);
 }
 
-enum class CompilerOperation { CollectSources, CompileProject };
+enum class CompilerOperation { CollectSources, InspectSource, CompileProject };
 
 godot::Dictionary invoke_typescript_compiler(CompilerOperation operation, const godot::Variant &argument) {
 	auto *isolate = NodeRuntime::isolate;
@@ -56,7 +56,8 @@ godot::Dictionary invoke_typescript_compiler(CompilerOperation operation, const 
 	v8::TryCatch try_catch(isolate);
 
 	const bool collect_sources = operation == CompilerOperation::CollectSources;
-	const char *function_name = collect_sources ? "__gode_collect_typescript_project_sources" : "__gode_compile_typescript_project";
+	const char *function_name = collect_sources ? "__gode_collect_typescript_project_sources" :
+			operation == CompilerOperation::InspectSource ? "__gode_inspect_typescript_source" : "__gode_compile_typescript_project";
 	v8::Local<v8::String> fn_name = v8::String::NewFromUtf8(isolate, function_name).ToLocalChecked();
 	v8::Local<v8::Value> fn_val;
 	if (!context->Global()->Get(context, fn_name).ToLocal(&fn_val) || !fn_val->IsFunction()) {
@@ -113,7 +114,7 @@ godot::Dictionary call_typescript_compiler(CompilerOperation operation, const go
 	v8::Locker locker(isolate);
 	v8::Isolate::Scope isolate_scope(isolate);
 	// Source discovery also runs on cache hits. Leave the shared isolate alone.
-	if (operation == CompilerOperation::CollectSources) {
+	if (operation != CompilerOperation::CompileProject) {
 		return invoke_typescript_compiler(operation, argument);
 	}
 
@@ -138,6 +139,10 @@ godot::Dictionary NodeRuntime::compile_typescript_project(const godot::Array &fi
 
 godot::Dictionary NodeRuntime::collect_typescript_project_sources(const godot::String &project_root) {
 	return call_typescript_compiler(CompilerOperation::CollectSources, project_root);
+}
+
+godot::Dictionary NodeRuntime::inspect_typescript_source(const godot::Dictionary &request) {
+	return call_typescript_compiler(CompilerOperation::InspectSource, request);
 }
 
 } // namespace gode

@@ -103,7 +103,7 @@ func _export_begin(features: PackedStringArray, is_debug: bool, path: String, fl
 				"exported_path": exported_path,
 			})
 
-	if not _add_typescript_export_manifest(export_manifest_outputs):
+	if not _add_typescript_export_manifest(export_manifest_outputs, result.get("modules", {})):
 		_restore_extension_state_after_export()
 		return
 
@@ -157,9 +157,10 @@ func _add_file_from_bytes(exported_path: String, source_path: String, error_mess
 		return false
 	return _add_export_file_bytes(exported_path, bytes)
 
-func _add_typescript_export_manifest(outputs: Array) -> bool:
+func _add_typescript_export_manifest(outputs: Array, modules: Dictionary) -> bool:
 	var manifest := {
 		"outputs": outputs,
+		"modules": modules,
 	}
 	return _add_export_file_bytes(TYPESCRIPT_EXPORT_MANIFEST_PATH, JSON.stringify(manifest, "\t").to_utf8_buffer())
 

@@ -1,5 +1,6 @@
 #include "runtime/addon_paths.h"
 #include "compiler/typescript_project_compiler.h"
+#include "script/typescript_path.h"
 
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/classes/dir_access.hpp>
@@ -25,7 +26,6 @@ constexpr const char *PROJECT_TYPESCRIPT_CONFIG_PATH = "res://tsconfig.json";
 constexpr const char *DEFAULT_TYPESCRIPT_CONFIG_PATH = GODE_ADDON_RES_PATH "config/tsconfig.json";
 constexpr const char *GODE_GLOBAL_TYPES_PATH = GODE_ADDON_RES_PATH "types/globals.d.ts";
 constexpr const char *GODE_MODULE_TYPES_PATH = GODE_ADDON_RES_PATH "types/godot.d.ts";
-constexpr const char *TYPESCRIPT_BUILD_ROOT = "res://.gode/build/typescript";
 constexpr const char *GODE_RUNTIME_BRIDGE_CLASS = "GodeRuntimeBridge";
 constexpr uint64_t FNV1A_64_OFFSET_BASIS = 14695981039346656037ULL;
 constexpr uint64_t FNV1A_64_PRIME = 1099511628211ULL;
@@ -98,49 +98,7 @@ void update_hash_file(uint64_t &hash, const String &path) {
 	update_hash_string(hash, content);
 }
 
-String normalize_path_string(const String &path) {
-	return path.replace("\\", "/").simplify_path();
-}
-
-bool path_has_parent_segment(const String &path) {
-	String normalized = path.replace("\\", "/");
-	PackedStringArray segments = normalized.split("/", false);
-	for (int64_t i = 0; i < segments.size(); i++) {
-		if (segments[i] == "..") {
-			return true;
-		}
-	}
-	return false;
-}
-
-String normalize_project_path(const String &path) {
-	String normalized = normalize_path_string(path);
-	if (normalized.begins_with("res://")) {
-		return normalized;
-	}
-	ProjectSettings *project_settings = ProjectSettings::get_singleton();
-	if (project_settings) {
-		String localized = normalize_path_string(project_settings->localize_path(normalized));
-		if (localized.begins_with("res://")) {
-			return localized;
-		}
-	}
-	return normalized;
-}
-
-String resource_relative_path(const String &source_path) {
-	String normalized = normalize_project_path(source_path);
-	if (normalized.begins_with("res://")) {
-		return normalized.substr(6);
-	}
-	return normalized;
-}
-
 String cache_root() {
-	return TYPESCRIPT_BUILD_ROOT;
-}
-
-String exported_build_root() {
 	return TYPESCRIPT_BUILD_ROOT;
 }
 
@@ -229,8 +187,7 @@ Array read_compile_inputs(const Array &inputs) {
 		Dictionary input = Dictionary(inputs[i]).duplicate();
 		String path = input["path"];
 		const bool directory = bool(input.get("directory", false));
-		const bool exists = directory ? DirAccess::dir_exists_absolute(path) :
-				FileAccess::file_exists(path) || DirAccess::dir_exists_absolute(path);
+		const bool exists = directory ? DirAccess::dir_exists_absolute(path) : FileAccess::file_exists(path);
 		input["exists"] = exists;
 		if (input.has("source")) {
 			input["source"] = exists ? Variant(FileAccess::get_file_as_string(path)) : Variant();
@@ -283,134 +240,33 @@ uint64_t project_input_hash(const Array &sources, const Array &inputs) {
 	return hash;
 }
 
-String compiled_path_for_source_internal(const String &source_path) {
-	String rel = resource_relative_path(source_path);
-	return cache_root().path_join(rel.get_basename() + ".js");
-}
-
-String exported_path_for_source_internal(const String &source_path) {
-	String rel = resource_relative_path(source_path);
-	return exported_build_root().path_join(rel.get_basename() + ".js");
-}
-
 Dictionary output_mapping_for_source(const String &source_path) {
+	const String path = typescript_output_path(source_path);
 	Dictionary output;
 	output["source"] = source_path;
-	output["path"] = compiled_path_for_source_internal(source_path);
-	output["exported_path"] = exported_path_for_source_internal(source_path);
+	output["path"] = path;
+	output["exported_path"] = path;
 	return output;
 }
 
-bool output_string_field_is_valid(const Dictionary &output, const String &field) {
-	Variant value = output.get(field, Variant());
-	return value.get_type() == Variant::STRING && !String(value).is_empty();
-}
-
 bool path_is_under_root(const String &path, const String &root_path) {
-	if (path_has_parent_segment(path) || path_has_parent_segment(root_path)) {
+	if (typescript_path_has_parent(path) || typescript_path_has_parent(root_path)) {
 		return false;
 	}
-
-	String normalized_path = normalize_path_string(path);
-	String root = normalize_path_string(root_path).trim_suffix("/");
-	return normalized_path == root || normalized_path.begins_with(root + String("/"));
-}
-
-bool path_has_extension(const String &path, const String &extension) {
-	return path.to_lower().ends_with(extension);
-}
-
-bool source_output_path_is_valid(const String &path) {
-	if (path_has_parent_segment(path)) {
-		return false;
-	}
-
-	String normalized = normalize_project_path(path);
-	return normalized.begins_with("res://") &&
-			(path_has_extension(normalized, ".ts") || path_has_extension(normalized, ".tsx")) &&
-			!path_has_extension(normalized, ".d.ts");
-}
-
-bool normalize_typescript_source_path(const String &path, String &r_source_path, String *r_error = nullptr) {
-	if (path_has_parent_segment(path)) {
-		if (r_error) {
-			*r_error = "TypeScript source path cannot contain parent-directory segments: " + path;
-		}
-		return false;
-	}
-
-	String normalized = normalize_project_path(path);
-	if (!source_output_path_is_valid(normalized)) {
-		if (r_error) {
-			*r_error = "Invalid TypeScript source path, expected a .ts or .tsx file under res://: " + path;
-		}
-		return false;
-	}
-
-	r_source_path = normalized;
-	return true;
-}
-
-bool output_entry_is_valid(const Variant &output_value) {
-	if (output_value.get_type() != Variant::DICTIONARY) {
-		return false;
-	}
-
-	Dictionary output = output_value;
-	if (!output_string_field_is_valid(output, "source") || !output_string_field_is_valid(output, "exported_path")) {
-		return false;
-	}
-	if (!source_output_path_is_valid(String(output["source"]))) {
-		return false;
-	}
-	if (!path_is_under_root(String(output["exported_path"]), exported_build_root()) || !path_has_extension(String(output["exported_path"]), ".js")) {
-		return false;
-	}
-	if (output.has("path")) {
-		String output_path = output["path"];
-		if (!output_string_field_is_valid(output, "path") ||
-				!path_is_under_root(output_path, cache_root()) ||
-				!path_has_extension(output_path, ".js")) {
-			return false;
-		}
-	}
-	return true;
-}
-
-bool output_for_source(const Array &outputs, const String &source_path, Dictionary &r_output) {
-	const String normalized_source_path = normalize_project_path(source_path);
-	for (int64_t i = 0; i < outputs.size(); i++) {
-		Variant output_value = outputs[i];
-		if (!output_entry_is_valid(output_value)) {
-			continue;
-		}
-
-		Dictionary output = output_value;
-		String output_source = output.get("source", String());
-		if (normalize_project_path(output_source) == normalized_source_path) {
-			r_output = output;
-			return true;
-		}
-	}
-	return false;
+	const String normalized = path.replace("\\", "/").simplify_path();
+	const String root = root_path.replace("\\", "/").simplify_path().trim_suffix("/");
+	return normalized == root || normalized.begins_with(root + String("/"));
 }
 
 bool compile_result_outputs_are_present(const Dictionary &result) {
 	if (!bool(result.get("ok", false))) {
 		return true;
 	}
-
-	Array outputs = result.has("outputs") ? Array(result["outputs"]) : Array();
-	for (int64_t i = 0; i < outputs.size(); i++) {
-		Variant output_value = outputs[i];
-		if (!output_entry_is_valid(output_value)) {
-			return false;
-		}
-		Dictionary output = output_value;
-		String output_path = output.get("path", String());
-		if (output_path.is_empty() || !FileAccess::file_exists(output_path)) {
-			return false;
-		}
+	// Only output_mapping_for_source populates the private cache. Callers
+	// receive deep copies, so only the files on disk can go stale here.
+	const Array outputs = result.get("outputs", Array());
+	for (const Dictionary &output : outputs) {
+		if (!FileAccess::file_exists(output["path"])) return false;
 	}
 	return true;
 }
@@ -653,6 +509,9 @@ Dictionary compile_project_internal(bool force) {
 	for (int64_t i = 0; i < emitted_outputs.size(); i++) {
 		Dictionary emitted = emitted_outputs[i];
 		String source_path = emitted["source"];
+		if (!is_canonical_resource_path(source_path) || !is_typescript_source_path(source_path)) {
+			return make_result(false, "Invalid TypeScript output source: " + source_path);
+		}
 		Dictionary output = output_mapping_for_source(source_path);
 		String output_path = output["path"];
 		String code = emitted["code"];
@@ -669,6 +528,7 @@ Dictionary compile_project_internal(bool force) {
 	}
 
 	result["outputs"] = actual_outputs;
+	result["modules"] = compile_result.get("modules", Dictionary());
 	result["compiled"] = written_count;
 	result["cached"] = false;
 	result["retryable"] = false;
@@ -700,17 +560,14 @@ Dictionary compile_typescript_source(const String &p_source_path, bool p_force) 
 
 	Dictionary result = compile_project_internal(p_force);
 	result["source"] = source_path;
-	result["path"] = compiled_path_for_source_internal(source_path);
-	result["exported_path"] = exported_path_for_source_internal(source_path);
+	result["path"] = typescript_output_path(source_path);
+	result["exported_path"] = result["path"];
 	if (bool(result.get("ok", false))) {
-		Array outputs = result.has("outputs") ? Array(result["outputs"]) : Array();
-		Dictionary output;
-		if (output_for_source(outputs, source_path, output)) {
-			result["path"] = output.get("path", result["path"]);
-			result["exported_path"] = output.get("exported_path", result["exported_path"]);
-		} else {
-			append_error_diagnostic(result, String("Source was not emitted by the active TypeScript project: ") + source_path);
+		const Array outputs = result["outputs"];
+		for (const Dictionary &output : outputs) {
+			if (output["source"] == source_path) return result;
 		}
+		append_error_diagnostic(result, String("Source was not emitted by the active TypeScript project: ") + source_path);
 	}
 	return result;
 }
@@ -720,15 +577,11 @@ String get_typescript_compiled_path(const String &p_source_path) {
 	if (!normalize_typescript_source_path(p_source_path, source_path)) {
 		return String();
 	}
-	return compiled_path_for_source_internal(source_path);
+	return typescript_output_path(source_path);
 }
 
 String get_typescript_exported_path(const String &p_source_path) {
-	String source_path;
-	if (!normalize_typescript_source_path(p_source_path, source_path)) {
-		return String();
-	}
-	return exported_path_for_source_internal(source_path);
+	return get_typescript_compiled_path(p_source_path);
 }
 
 String get_typescript_cache_root() {

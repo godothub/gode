@@ -19,7 +19,7 @@ LEAK_RE = re.compile(
 	r"(WARNING|ERROR): .*leaked|Leaked instance:|Orphan StringName: (Gode|TypeScriptScript)",
 	re.IGNORECASE,
 )
-ERROR_RE = re.compile(r"^ERROR:", re.IGNORECASE)
+ERROR_RE = re.compile(r"^(?:SCRIPT )?ERROR:", re.IGNORECASE)
 MACOS_CA_ERROR_RE = re.compile(r'^ERROR: Condition "ret != noErr" is true\. Returning: ""$')
 
 

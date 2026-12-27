@@ -1,4 +1,5 @@
 #include "script/typescript_script.h"
+#include "script/typescript_path.h"
 #include "runtime/node_runtime.h"
 #include "runtime/value_convert.h"
 #include "script/typescript_compile_service.h"
@@ -41,105 +42,23 @@ static std::string strip_quotes(std::string text) {
 	return text;
 }
 
-static String existing_source_candidate(const String &path, bool include_dts) {
-	const String lower = path.to_lower();
-	if (lower.ends_with(".d.ts")) {
-		return include_dts && FileAccess::file_exists(path) ? path : String();
-	}
-	if ((lower.ends_with(".ts") || lower.ends_with(".tsx")) && FileAccess::file_exists(path)) {
-		return path;
-	}
-	return String();
-}
+// All recursive property lookups use one compiler snapshot, even when a
+// type alias or interface lives in a different file from the script.
+struct MetadataSource {
+	String path;
+	Dictionary modules;
 
-static String first_existing_source_candidate(const String &base, bool include_dts) {
-	const String lower = base.to_lower();
-	if (lower.ends_with(".d.ts") || lower.ends_with(".ts") || lower.ends_with(".tsx")) {
-		return existing_source_candidate(base, include_dts);
+	Dictionary info() const {
+		return modules.get(path, Dictionary());
 	}
 
-	if (lower.ends_with(".jsx")) {
-		const String stem = base.substr(0, base.length() - 4);
-		String candidate = existing_source_candidate(stem + String(".tsx"), include_dts);
-		if (!candidate.is_empty()) {
-			return candidate;
-		}
-		candidate = existing_source_candidate(stem + String(".ts"), include_dts);
-		if (!candidate.is_empty()) {
-			return candidate;
-		}
-		if (include_dts) {
-			candidate = existing_source_candidate(stem + String(".d.ts"), include_dts);
-			if (!candidate.is_empty()) {
-				return candidate;
-			}
-		}
-		return FileAccess::file_exists(base) ? base : String();
+	String imported_path(const std::string &specifier, bool include_dts) const {
+		const Dictionary imports = info().get("imports", Dictionary());
+		const String target = imports.get(String::utf8(specifier.c_str()), String());
+		if (!is_canonical_resource_path(target)) return String();
+		return is_typescript_source_path(target, include_dts) ? target : String();
 	}
-
-	for (const char *extension : { ".js", ".mjs", ".cjs" }) {
-		if (!lower.ends_with(extension)) {
-			continue;
-		}
-		const String stem = base.substr(0, base.length() - String(extension).length());
-		String candidate = existing_source_candidate(stem + String(".ts"), include_dts);
-		if (!candidate.is_empty()) {
-			return candidate;
-		}
-		candidate = existing_source_candidate(stem + String(".tsx"), include_dts);
-		if (!candidate.is_empty()) {
-			return candidate;
-		}
-		if (include_dts) {
-			candidate = existing_source_candidate(stem + String(".d.ts"), include_dts);
-			if (!candidate.is_empty()) {
-				return candidate;
-			}
-		}
-		return FileAccess::file_exists(base) ? base : String();
-	}
-
-	for (const String &candidate : { base + String(".ts"), base + String(".tsx") }) {
-		String resolved = existing_source_candidate(candidate, include_dts);
-		if (!resolved.is_empty()) {
-			return resolved;
-		}
-	}
-	if (include_dts) {
-		String resolved = existing_source_candidate(base + String(".d.ts"), include_dts);
-		if (!resolved.is_empty()) {
-			return resolved;
-		}
-	}
-	for (const String &candidate : { base.path_join("index.ts"), base.path_join("index.tsx") }) {
-		String resolved = existing_source_candidate(candidate, include_dts);
-		if (!resolved.is_empty()) {
-			return resolved;
-		}
-	}
-	if (include_dts) {
-		String resolved = existing_source_candidate(base.path_join("index.d.ts"), include_dts);
-		if (!resolved.is_empty()) {
-			return resolved;
-		}
-	}
-	if (FileAccess::file_exists(base)) {
-		return base;
-	}
-	return String();
-}
-
-static bool is_relative_module_specifier(const std::string &import_path) {
-	return import_path.find("./") == 0 || import_path.find("../") == 0;
-}
-
-static String resolve_imported_typescript_path(const String &file_path, const std::string &import_path, bool include_dts) {
-	if (!is_relative_module_specifier(import_path)) {
-		return String();
-	}
-	const String base = file_path.get_base_dir().path_join(String(import_path.c_str())).replace("\\", "/").simplify_path();
-	return first_existing_source_candidate(base, include_dts);
-}
+};
 
 static String class_name_tail(String class_name) {
 	class_name = class_name.strip_edges();
@@ -566,7 +485,7 @@ static bool godot_namespace_import_binds_name(const std::string &source, TSNode 
 	return false;
 }
 
-static ImportedSymbolResolution resolve_imported_symbol(const String &file_path, const std::string &source, TSNode root_node, uint32_t child_count, const StringName &local_name, const StringName &qualifier = StringName(), bool include_dts = false) {
+static ImportedSymbolResolution resolve_imported_symbol(const MetadataSource &file, const std::string &source, TSNode root_node, uint32_t child_count, const StringName &local_name, const StringName &qualifier = StringName(), bool include_dts = false) {
 	ImportedSymbolResolution resolution;
 	if (local_name.is_empty()) {
 		return resolution;
@@ -623,7 +542,7 @@ static ImportedSymbolResolution resolve_imported_symbol(const String &file_path,
 		}
 
 		std::string import_path = import_source_from_statement(child, source);
-		resolution.path = resolve_imported_typescript_path(file_path, import_path, include_dts);
+		resolution.path = file.imported_path(import_path, include_dts);
 		resolution.imported_name = imported_name;
 		resolution.default_import = default_import;
 		if (!resolution.path.is_empty()) {
@@ -631,10 +550,6 @@ static ImportedSymbolResolution resolve_imported_symbol(const String &file_path,
 		}
 	}
 	return resolution;
-}
-
-static String resolve_imported_class_path(const String &file_path, const std::string &source, TSNode root_node, uint32_t child_count, const StringName &class_name, const StringName &class_qualifier = StringName()) {
-	return resolve_imported_symbol(file_path, source, root_node, child_count, class_name, class_qualifier, false).path;
 }
 
 static std::string normalize_numeric_literal(std::string text) {
@@ -796,7 +711,7 @@ struct ExportTypeClassification {
 struct TypeParameterBinding {
 	std::string name;
 	std::string argument;
-	String file_path;
+	MetadataSource file;
 	const std::string *source = nullptr;
 	TSNode root_node = {};
 	uint32_t child_count = 0;
@@ -818,7 +733,7 @@ static const TypeParameterBinding *find_type_parameter_binding(const std::vector
 static bool build_type_parameter_bindings(
 		const std::vector<std::string> &parameters,
 		const std::vector<std::string> &arguments,
-		const String &file_path,
+		const MetadataSource &file,
 		const std::string &source,
 		TSNode root_node,
 		uint32_t child_count,
@@ -835,7 +750,7 @@ static bool build_type_parameter_bindings(
 		TypeParameterBinding binding;
 		binding.name = parameters[i];
 		binding.argument = arguments[i];
-		binding.file_path = file_path;
+		binding.file = file;
 		binding.source = &source;
 		binding.root_node = root_node;
 		binding.child_count = child_count;
@@ -849,7 +764,7 @@ static bool build_type_parameter_bindings(
 
 static ExportTypeClassification classify_export_type(
 		const std::string &type_str,
-		const String &file_path,
+		const MetadataSource &file,
 		const std::string &source,
 		TSNode root_node,
 		uint32_t child_count,
@@ -1257,7 +1172,7 @@ struct ExportObjectResolution {
 };
 
 static ExportObjectResolution resolve_typescript_object_kind(
-		const String &file_path,
+		const MetadataSource &file,
 		const std::string &source,
 		TSNode root_node,
 		uint32_t child_count,
@@ -1277,7 +1192,7 @@ static ExportObjectResolution resolve_typescript_object_kind(
 		return resolution;
 	}
 
-	const std::string visit_key = string_to_utf8(file_path) + "::" + string_to_utf8(String(class_qualifier)) + "." + string_to_utf8(String(class_name));
+	const std::string visit_key = string_to_utf8(file.path) + "::" + string_to_utf8(String(class_qualifier)) + "." + string_to_utf8(String(class_name));
 	if (visited.find(visit_key) != visited.end()) {
 		return resolution;
 	}
@@ -1289,7 +1204,7 @@ static ExportObjectResolution resolve_typescript_object_kind(
 		class_node = find_class_declaration_by_name(root_node, child_count, source, class_name);
 	}
 
-	String next_file_path = file_path;
+	MetadataSource next_file = file;
 	std::string next_source = source;
 	TSParser *external_parser = nullptr;
 	TSTree *external_tree = nullptr;
@@ -1297,7 +1212,7 @@ static ExportObjectResolution resolve_typescript_object_kind(
 	uint32_t next_child_count = child_count;
 
 	if (ts_node_is_null(class_node)) {
-		ImportedSymbolResolution imported = resolve_imported_symbol(file_path, source, root_node, child_count, class_name, class_qualifier, false);
+		ImportedSymbolResolution imported = resolve_imported_symbol(file, source, root_node, child_count, class_name, class_qualifier, false);
 		if (imported.path.is_empty()) {
 			return resolution;
 		}
@@ -1307,7 +1222,7 @@ static ExportObjectResolution resolve_typescript_object_kind(
 			return resolution;
 		}
 
-		next_file_path = imported.path;
+		next_file.path = imported.path;
 		next_source = imported_source.utf8().get_data();
 		external_parser = ts_parser_new();
 		if (!external_parser) {
@@ -1341,7 +1256,7 @@ static ExportObjectResolution resolve_typescript_object_kind(
 		if (!ts_node_is_null(base_node)) {
 			StringName base_name = class_name_from_extends_node(base_node, next_source);
 			StringName base_qualifier = qualifier_from_extends_node(base_node, next_source);
-			ExportObjectResolution base_resolution = resolve_typescript_object_kind(next_file_path, next_source, next_root_node, next_child_count, base_name, base_qualifier, depth + 1, visited);
+			ExportObjectResolution base_resolution = resolve_typescript_object_kind(next_file, next_source, next_root_node, next_child_count, base_name, base_qualifier, depth + 1, visited);
 			if (base_resolution.kind != ExportTypeKind::UNKNOWN) {
 				resolution.kind = base_resolution.kind;
 				resolution.class_name = resolved_class_name;
@@ -1370,7 +1285,7 @@ static bool is_string_literal_type_text(const std::string &type_text) {
 
 static bool classify_type_alias_reference(
 		const std::string &type_str,
-		const String &file_path,
+		const MetadataSource &file,
 		const std::string &source,
 		TSNode root_node,
 		uint32_t child_count,
@@ -1386,13 +1301,13 @@ static bool classify_type_alias_reference(
 	TypeAliasDefinition alias_definition = find_type_alias_definition(root_node, child_count, source, alias_name);
 	if (type_alias_definition_is_valid(alias_definition)) {
 		std::vector<TypeParameterBinding> alias_bindings;
-		if (build_type_parameter_bindings(alias_definition.type_parameters, alias_reference.arguments, file_path, source, root_node, child_count, type_parameter_bindings, alias_bindings)) {
-			r_classification = classify_export_type(alias_definition.value, file_path, source, root_node, child_count, alias_depth + 1, &alias_bindings);
+		if (build_type_parameter_bindings(alias_definition.type_parameters, alias_reference.arguments, file, source, root_node, child_count, type_parameter_bindings, alias_bindings)) {
+			r_classification = classify_export_type(alias_definition.value, file, source, root_node, child_count, alias_depth + 1, &alias_bindings);
 		}
 		return true;
 	}
 
-	const ImportedSymbolResolution imported = resolve_imported_symbol(file_path, source, root_node, child_count, alias_name, qualifier_from_type_text(type_str), true);
+	const ImportedSymbolResolution imported = resolve_imported_symbol(file, source, root_node, child_count, alias_name, qualifier_from_type_text(type_str), true);
 	if (imported.path.is_empty() || imported.imported_name.is_empty()) {
 		return false;
 	}
@@ -1423,8 +1338,8 @@ static bool classify_type_alias_reference(
 	const bool found = type_alias_definition_is_valid(alias_definition);
 	if (found) {
 		std::vector<TypeParameterBinding> alias_bindings;
-		if (build_type_parameter_bindings(alias_definition.type_parameters, alias_reference.arguments, file_path, source, root_node, child_count, type_parameter_bindings, alias_bindings)) {
-			r_classification = classify_export_type(alias_definition.value, imported.path, imported_source_text, external_root, external_child_count, alias_depth + 1, &alias_bindings);
+		if (build_type_parameter_bindings(alias_definition.type_parameters, alias_reference.arguments, file, source, root_node, child_count, type_parameter_bindings, alias_bindings)) {
+			r_classification = classify_export_type(alias_definition.value, { imported.path, file.modules }, imported_source_text, external_root, external_child_count, alias_depth + 1, &alias_bindings);
 		}
 	}
 
@@ -1435,7 +1350,7 @@ static bool classify_type_alias_reference(
 
 static ExportTypeClassification classify_export_type(
 		const std::string &type_str,
-		const String &file_path,
+		const MetadataSource &file,
 		const std::string &source,
 		TSNode root_node,
 		uint32_t child_count,
@@ -1483,10 +1398,10 @@ static ExportTypeClassification classify_export_type(
 	const std::string &effective_type = effective_types.front();
 	const TypeParameterBinding *type_parameter = find_type_parameter_binding(type_parameter_bindings, effective_type);
 	if (type_parameter && type_parameter->source) {
-		return classify_export_type(type_parameter->argument, type_parameter->file_path, *type_parameter->source, type_parameter->root_node, type_parameter->child_count, alias_depth + 1, &type_parameter->bindings);
+		return classify_export_type(type_parameter->argument, type_parameter->file, *type_parameter->source, type_parameter->root_node, type_parameter->child_count, alias_depth + 1, &type_parameter->bindings);
 	}
 	ExportTypeClassification alias_classification;
-	if (classify_type_alias_reference(effective_type, file_path, source, root_node, child_count, alias_depth, type_parameter_bindings, alias_classification)) {
+	if (classify_type_alias_reference(effective_type, file, source, root_node, child_count, alias_depth, type_parameter_bindings, alias_classification)) {
 		return alias_classification;
 	}
 	if (is_string_literal_type_text(effective_type)) {
@@ -1498,7 +1413,7 @@ static ExportTypeClassification classify_export_type(
 		classification.variant_type = Variant::ARRAY;
 		const std::string element_type_str = array_element_type_text(effective_type);
 		if (!element_type_str.empty()) {
-			classification.element_type = std::make_unique<ExportTypeClassification>(classify_export_type(element_type_str, file_path, source, root_node, child_count, alias_depth, type_parameter_bindings));
+			classification.element_type = std::make_unique<ExportTypeClassification>(classify_export_type(element_type_str, file, source, root_node, child_count, alias_depth, type_parameter_bindings));
 		}
 		return classification;
 	}
@@ -1509,8 +1424,8 @@ static ExportTypeClassification classify_export_type(
 		std::string key_type_str;
 		std::string value_type_str;
 		if (dictionary_element_type_text(effective_type, key_type_str, value_type_str)) {
-			classification.key_type = std::make_unique<ExportTypeClassification>(classify_export_type(key_type_str, file_path, source, root_node, child_count, alias_depth, type_parameter_bindings));
-			classification.element_type = std::make_unique<ExportTypeClassification>(classify_export_type(value_type_str, file_path, source, root_node, child_count, alias_depth, type_parameter_bindings));
+			classification.key_type = std::make_unique<ExportTypeClassification>(classify_export_type(key_type_str, file, source, root_node, child_count, alias_depth, type_parameter_bindings));
+			classification.element_type = std::make_unique<ExportTypeClassification>(classify_export_type(value_type_str, file, source, root_node, child_count, alias_depth, type_parameter_bindings));
 		}
 		return classification;
 	}
@@ -1530,7 +1445,7 @@ static ExportTypeClassification classify_export_type(
 	StringName resolved_class_name = type_class_name;
 	if (object_kind == ExportTypeKind::UNKNOWN) {
 		std::unordered_set<std::string> visited;
-		ExportObjectResolution object_resolution = resolve_typescript_object_kind(file_path, source, root_node, child_count, type_class_name, qualifier_from_type_text(effective_type), 0, visited);
+		ExportObjectResolution object_resolution = resolve_typescript_object_kind(file, source, root_node, child_count, type_class_name, qualifier_from_type_text(effective_type), 0, visited);
 		object_kind = object_resolution.kind;
 		if (!object_resolution.class_name.is_empty()) {
 			resolved_class_name = object_resolution.class_name;
@@ -1629,11 +1544,11 @@ static void apply_export_type_classification(PropertyInfo &property, const Expor
 static void configure_property_type(
 		PropertyInfo &property,
 		const std::string &type_str,
-		const String &file_path,
+		const MetadataSource &file,
 		const std::string &source,
 		TSNode root_node,
 		uint32_t child_count) {
-	const ExportTypeClassification classification = classify_export_type(type_str, file_path, source, root_node, child_count);
+	const ExportTypeClassification classification = classify_export_type(type_str, file, source, root_node, child_count);
 	apply_export_type_classification(property, classification);
 }
 
@@ -1649,8 +1564,8 @@ static void finalize_explicit_object_hint(PropertyInfo &property) {
 	}
 }
 
-static void parse_class_members(TSNode class_node, const std::string &source, const String &file_path, TSNode root_node, uint32_t child_count, HashMap<StringName, PropertyInfo> &properties, Vector<PropertyInfo> &property_list, HashMap<StringName, StringName> &interface_array_schemas, HashMap<StringName, Variant> &property_defaults, HashMap<StringName, MethodInfo> &methods, HashMap<StringName, MethodInfo> &static_methods, HashMap<StringName, MethodInfo> &signals, HashMap<StringName, Dictionary> &rpc_configs, HashMap<StringName, int> &member_lines, const HashMap<StringName, Vector<PropertyInfo>> &interfaces, bool properties_only = false);
-static void parse_static_exports(TSNode class_node, const std::string &source, const String &file_path, TSNode root_node, uint32_t child_count, HashMap<StringName, PropertyInfo> &properties, Vector<PropertyInfo> &property_list, HashMap<StringName, Variant> &property_defaults);
+static void parse_class_members(TSNode class_node, const std::string &source, const MetadataSource &file, TSNode root_node, uint32_t child_count, HashMap<StringName, PropertyInfo> &properties, Vector<PropertyInfo> &property_list, HashMap<StringName, StringName> &interface_array_schemas, HashMap<StringName, Variant> &property_defaults, HashMap<StringName, MethodInfo> &methods, HashMap<StringName, MethodInfo> &static_methods, HashMap<StringName, MethodInfo> &signals, HashMap<StringName, Dictionary> &rpc_configs, HashMap<StringName, int> &member_lines, const HashMap<StringName, Vector<PropertyInfo>> &interfaces, bool properties_only = false);
+static void parse_static_exports(TSNode class_node, const std::string &source, const MetadataSource &file, TSNode root_node, uint32_t child_count, HashMap<StringName, PropertyInfo> &properties, Vector<PropertyInfo> &property_list, HashMap<StringName, Variant> &property_defaults);
 static HashSet<StringName> parse_exported_field_defaults(TSNode class_node, const std::string &source, const HashMap<StringName, PropertyInfo> &properties, HashMap<StringName, Variant> &property_defaults);
 
 static void collect_parent_properties(
@@ -1658,7 +1573,7 @@ static void collect_parent_properties(
 		const std::string &source,
 		TSNode root_node,
 		uint32_t child_count,
-		const String &file_path,
+		const MetadataSource &file,
 		HashMap<StringName, PropertyInfo> &properties,
 		Vector<PropertyInfo> &property_list,
 		HashMap<StringName, StringName> &interface_array_schemas,
@@ -1737,16 +1652,16 @@ static void collect_parent_properties(
 		HashMap<StringName, Dictionary> parent_rpc_configs;
 		HashMap<StringName, int> parent_member_lines;
 		// Use the same parser as the default class, including hints and interface schemas.
-		parse_class_members(parent_node, source, file_path, root_node, child_count, parent_properties, parent_property_list, parent_schemas, parent_defaults, parent_methods, parent_static_methods, parent_signals, parent_rpc_configs, parent_member_lines, interfaces, true);
-		parse_static_exports(parent_node, source, file_path, root_node, child_count, parent_properties, parent_property_list, parent_defaults);
+		parse_class_members(parent_node, source, file, root_node, child_count, parent_properties, parent_property_list, parent_schemas, parent_defaults, parent_methods, parent_static_methods, parent_signals, parent_rpc_configs, parent_member_lines, interfaces, true);
+		parse_static_exports(parent_node, source, file, root_node, child_count, parent_properties, parent_property_list, parent_defaults);
 		parse_exported_field_defaults(parent_node, source, parent_properties, parent_defaults);
-		collect_parent_properties(parent_node, source, root_node, child_count, file_path, parent_properties, parent_property_list, parent_schemas, parent_defaults, interfaces, visited_classes, r_imported_base);
+		collect_parent_properties(parent_node, source, root_node, child_count, file, parent_properties, parent_property_list, parent_schemas, parent_defaults, interfaces, visited_classes, r_imported_base);
 		inherit_properties(parent_properties, parent_property_list, parent_schemas, parent_defaults);
 		return;
 	}
 
-	String ts_path = resolve_imported_class_path(file_path, source, root_node, child_count, parent_name, parent_qualifier);
-	if (ts_path.is_empty()) {
+	const String ts_path = file.info().get("base", String());
+	if (ts_path == file.path || !is_canonical_resource_path(ts_path) || !is_typescript_source_path(ts_path)) {
 		return;
 	}
 	Ref<TypeScriptScript> parent_ts = ResourceLoader::get_singleton()->load(ts_path);
@@ -1756,7 +1671,7 @@ static void collect_parent_properties(
 	}
 }
 
-static void collect_interfaces_from_node(TSNode root_node, uint32_t child_count, const std::string &source, const String &file_path, HashMap<StringName, Vector<PropertyInfo>> &interfaces);
+static void collect_interfaces_from_node(TSNode root_node, uint32_t child_count, const std::string &source, const MetadataSource &file, HashMap<StringName, Vector<PropertyInfo>> &interfaces);
 
 // Recursively parse object literals and store values as prefix::key entries in property_defaults.
 static void parse_object_defaults(TSNode obj_node, const std::string &source, const std::string &prefix, HashMap<StringName, Variant> &property_defaults) {
@@ -1799,11 +1714,11 @@ static void parse_object_defaults(TSNode obj_node, const std::string &source, co
 	}
 }
 
-static HashMap<StringName, Vector<PropertyInfo>> parse_interfaces(TSNode root_node, uint32_t child_count, const std::string &source, const String &file_path) {
+static HashMap<StringName, Vector<PropertyInfo>> parse_interfaces(TSNode root_node, uint32_t child_count, const std::string &source, const MetadataSource &file) {
 	HashMap<StringName, Vector<PropertyInfo>> interfaces;
 
 	// Parse interfaces declared in the current file.
-	collect_interfaces_from_node(root_node, child_count, source, file_path, interfaces);
+	collect_interfaces_from_node(root_node, child_count, source, file, interfaces);
 
 	// Scan imports and load interfaces from external files.
 	for (uint32_t i = 0; i < child_count; i++) {
@@ -1820,7 +1735,7 @@ static HashMap<StringName, Vector<PropertyInfo>> parse_interfaces(TSNode root_no
 		uint32_t ss = ts_node_start_byte(src_node);
 		uint32_t se = ts_node_end_byte(src_node);
 		std::string import_path = source.substr(ss + 1, se - ss - 2);
-		String ts_path = resolve_imported_typescript_path(file_path, import_path, true);
+		String ts_path = file.imported_path(import_path, true);
 		if (ts_path.is_empty()) {
 			continue;
 		}
@@ -1844,7 +1759,7 @@ static HashMap<StringName, Vector<PropertyInfo>> parse_interfaces(TSNode root_no
 		TSNode ext_root = ts_tree_root_node(ext_tree);
 		uint32_t ext_count = ts_node_child_count(ext_root);
 
-		collect_interfaces_from_node(ext_root, ext_count, ext_src, ts_path, interfaces);
+		collect_interfaces_from_node(ext_root, ext_count, ext_src, { ts_path, file.modules }, interfaces);
 
 		ts_tree_delete(ext_tree);
 		ts_parser_delete(ext_parser);
@@ -1853,7 +1768,7 @@ static HashMap<StringName, Vector<PropertyInfo>> parse_interfaces(TSNode root_no
 	return interfaces;
 }
 
-static void collect_interfaces_from_node(TSNode root_node, uint32_t child_count, const std::string &source, const String &file_path, HashMap<StringName, Vector<PropertyInfo>> &interfaces) {
+static void collect_interfaces_from_node(TSNode root_node, uint32_t child_count, const std::string &source, const MetadataSource &file, HashMap<StringName, Vector<PropertyInfo>> &interfaces) {
 	for (uint32_t i = 0; i < child_count; i++) {
 		TSNode child = ts_node_child(root_node, i);
 		TSNode iface_node = { 0 };
@@ -1910,7 +1825,7 @@ static void collect_interfaces_from_node(TSNode root_node, uint32_t child_count,
 			TSNode type_node = ts_node_child_by_field_name(member, "type", 4);
 			if (!ts_node_is_null(type_node)) {
 				std::string type_str = type_text_from_annotation(type_node, source);
-				configure_property_type(pi, type_str, file_path, source, root_node, child_count);
+				configure_property_type(pi, type_str, file, source, root_node, child_count);
 				// Preserve the raw type name so nested object detection can use it when the type is not a known Variant.
 				if (pi.type == Variant::NIL) {
 					pi.class_name = StringName(type_str.c_str());
@@ -2577,7 +2492,7 @@ static bool method_node_is_accessor(TSNode method_node, TSNode name_node) {
 	return false;
 }
 
-static void parse_class_members(TSNode class_node, const std::string &source, const String &file_path, TSNode root_node, uint32_t child_count, HashMap<StringName, PropertyInfo> &properties, Vector<PropertyInfo> &property_list, HashMap<StringName, StringName> &interface_array_schemas, HashMap<StringName, Variant> &property_defaults, HashMap<StringName, MethodInfo> &methods, HashMap<StringName, MethodInfo> &static_methods, HashMap<StringName, MethodInfo> &signals, HashMap<StringName, Dictionary> &rpc_configs, HashMap<StringName, int> &member_lines, const HashMap<StringName, Vector<PropertyInfo>> &interfaces, bool properties_only) {
+static void parse_class_members(TSNode class_node, const std::string &source, const MetadataSource &file, TSNode root_node, uint32_t child_count, HashMap<StringName, PropertyInfo> &properties, Vector<PropertyInfo> &property_list, HashMap<StringName, StringName> &interface_array_schemas, HashMap<StringName, Variant> &property_defaults, HashMap<StringName, MethodInfo> &methods, HashMap<StringName, MethodInfo> &static_methods, HashMap<StringName, MethodInfo> &signals, HashMap<StringName, Dictionary> &rpc_configs, HashMap<StringName, int> &member_lines, const HashMap<StringName, Vector<PropertyInfo>> &interfaces, bool properties_only) {
 	static constexpr const char *EXPORT_DECORATORS[] = { "Export" };
 	TSNode body_node = ts_node_child_by_field_name(class_node, "body", 4);
 	if (ts_node_is_null(body_node)) {
@@ -2730,7 +2645,7 @@ static void parse_class_members(TSNode class_node, const std::string &source, co
 			std::string type_str;
 			if (!ts_node_is_null(field_type_node)) {
 				type_str = type_text_from_annotation(field_type_node, source);
-				configure_property_type(pi, type_str, file_path, source, root_node, child_count);
+				configure_property_type(pi, type_str, file, source, root_node, child_count);
 			}
 			finalize_explicit_object_hint(pi);
 
@@ -2751,7 +2666,7 @@ static void parse_class_members(TSNode class_node, const std::string &source, co
 			} else if (!type_str.empty() && iface_key.contains("[]") && interfaces.has(iface_key.substr(0, iface_key.length() - 2))) {
 				StringName inner_type = iface_key.substr(0, iface_key.length() - 2);
 				if (interfaces.has(inner_type)) {
-					const StringName schema_id(String(file_path) + "::" + String(inner_type));
+					const StringName schema_id(file.path + String("::") + String(inner_type));
 					// The container remains a regular Godot Array. Its typed element is a
 					// Resource whose dynamic property list is populated from the interface.
 					pi.type = Variant::ARRAY;
@@ -2877,7 +2792,7 @@ static void upsert_ordered_property(const PropertyInfo &property, HashMap<String
 	property_list.push_back(property);
 }
 
-static void parse_exports_object(TSNode obj_node, const std::string &source, const String &file_path, TSNode root_node, uint32_t child_count, HashMap<StringName, PropertyInfo> &properties, Vector<PropertyInfo> &property_list, HashMap<StringName, Variant> &property_defaults) {
+static void parse_exports_object(TSNode obj_node, const std::string &source, const MetadataSource &file, TSNode root_node, uint32_t child_count, HashMap<StringName, PropertyInfo> &properties, Vector<PropertyInfo> &property_list, HashMap<StringName, Variant> &property_defaults) {
 	// obj_node is the outer object. Each pair key is a property name and each value is a descriptor object: { type, default, ... }.
 	for (uint32_t j = 0; j < ts_node_child_count(obj_node); j++) {
 		TSNode pair = ts_node_child(obj_node, j);
@@ -2937,7 +2852,7 @@ static void parse_exports_object(TSNode obj_node, const std::string &source, con
 		}
 
 		if (!type_str.empty()) {
-			configure_property_type(pi, type_str, file_path, source, root_node, child_count);
+			configure_property_type(pi, type_str, file, source, root_node, child_count);
 		}
 		finalize_explicit_object_hint(pi);
 		if (!ts_node_is_null(default_node)) {
@@ -3005,7 +2920,7 @@ static HashSet<StringName> parse_exported_field_defaults(TSNode class_node, cons
 }
 
 // static exports = {...} appears in the TypeScript class body as a public_field_definition with a static modifier.
-static void parse_static_exports(TSNode class_node, const std::string &source, const String &file_path, TSNode root_node, uint32_t child_count, HashMap<StringName, PropertyInfo> &properties, Vector<PropertyInfo> &property_list, HashMap<StringName, Variant> &property_defaults) {
+static void parse_static_exports(TSNode class_node, const std::string &source, const MetadataSource &file, TSNode root_node, uint32_t child_count, HashMap<StringName, PropertyInfo> &properties, Vector<PropertyInfo> &property_list, HashMap<StringName, Variant> &property_defaults) {
 	TSNode body = ts_node_child_by_field_name(class_node, "body", 4);
 	if (ts_node_is_null(body)) {
 		return;
@@ -3038,7 +2953,7 @@ static void parse_static_exports(TSNode class_node, const std::string &source, c
 			continue;
 		}
 
-		parse_exports_object(value, source, file_path, root_node, child_count, properties, property_list, property_defaults);
+		parse_exports_object(value, source, file, root_node, child_count, properties, property_list, property_defaults);
 		return;
 	}
 }
@@ -3071,7 +2986,7 @@ bool TypeScriptScript::compile() const {
 	global_class_name = StringName();
 	class_name = StringName();
 	base_class_name = StringName();
-	base_script_path = String();
+	imported_base.unref();
 	property_list.clear();
 	interface_array_schemas.clear();
 	methods.clear();
@@ -3094,7 +3009,8 @@ bool TypeScriptScript::compile() const {
 	};
 
 	bool retryable_compile_failure = true;
-	if (!ensure_typescript_script_compiled(path, nullptr, &retryable_compile_failure)) {
+	MetadataSource file{ path, {} };
+	if (!ensure_typescript_script_compiled(path, nullptr, &retryable_compile_failure, &file.modules)) {
 		if (retryable_compile_failure) {
 			is_valid = false;
 			return false;
@@ -3132,17 +3048,12 @@ bool TypeScriptScript::compile() const {
 		return finish_failed_compile_attempt();
 	}
 
-	HashMap<StringName, Vector<PropertyInfo>> interfaces = parse_interfaces(root_node, child_count, source, get_path());
+	HashMap<StringName, Vector<PropertyInfo>> interfaces = parse_interfaces(root_node, child_count, source, file);
 	parse_class_metadata(class_node, source, class_name, base_class_name);
+	base_class_name = file.info().get("nativeBase", base_class_name);
 	global_class_name = global_class_name_annotation(root_node, child_count, class_node, source);
-	StringName base_class_qualifier;
-	TSNode base_class_node = extends_class_node_from_class(class_node);
-	if (!ts_node_is_null(base_class_node)) {
-		base_class_qualifier = qualifier_from_extends_node(base_class_node, source);
-	}
-	base_script_path = resolve_imported_class_path(get_path(), source, root_node, child_count, base_class_name, base_class_qualifier);
-	parse_class_members(class_node, source, get_path(), root_node, child_count, properties, property_list, interface_array_schemas, property_defaults, methods, static_methods, signals, rpc_configs, member_lines, interfaces);
-	parse_static_exports(class_node, source, get_path(), root_node, child_count, properties, property_list, property_defaults);
+	parse_class_members(class_node, source, file, root_node, child_count, properties, property_list, interface_array_schemas, property_defaults, methods, static_methods, signals, rpc_configs, member_lines, interfaces);
+	parse_static_exports(class_node, source, file, root_node, child_count, properties, property_list, property_defaults);
 	parse_exported_field_defaults(class_node, source, properties, property_defaults);
 	HashSet<StringName> visited_classes;
 	visited_classes.insert(class_name);
@@ -3150,7 +3061,7 @@ bool TypeScriptScript::compile() const {
 	is_dirty = false;
 	// The ESM loader checks the linked base chain when the class is requested.
 	Ref<TypeScriptScript> next_base;
-	collect_parent_properties(class_node, source, root_node, child_count, get_path(), properties, property_list, interface_array_schemas, property_defaults, interfaces, visited_classes, next_base);
+	collect_parent_properties(class_node, source, root_node, child_count, file, properties, property_list, interface_array_schemas, property_defaults, interfaces, visited_classes, next_base);
 	imported_base = next_base;
 
 	ts_tree_delete(tree);

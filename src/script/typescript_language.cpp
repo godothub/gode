@@ -1,10 +1,11 @@
 #include <godot_cpp/variant/utility_functions.hpp>
 #include "script/typescript_language.h"
+#include "script/typescript_path.h"
+#include "script/typescript_compile_service.h"
 #include "script/typescript_loader.h"
 #include "script/typescript_script.h"
 #include <tree_sitter/api.h>
 #include <godot_cpp/classes/file_access.hpp>
-#include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/core/memory.hpp>
 #include <godot_cpp/variant/array.hpp>
 
@@ -89,31 +90,6 @@ String sanitize_typescript_identifier(const String &p_name, const String &p_fall
 		identifier += "_gd";
 	}
 	return identifier;
-}
-
-bool path_has_parent_segment(const String &p_path) {
-	PackedStringArray segments = p_path.replace("\\", "/").split("/", false);
-	for (int64_t i = 0; i < segments.size(); i++) {
-		if (segments[i] == "..") {
-			return true;
-		}
-	}
-	return false;
-}
-
-String normalize_resource_script_path(const String &p_path) {
-	String path = p_path.replace("\\", "/").simplify_path();
-	if (path.begins_with("res://")) {
-		return path;
-	}
-
-	ProjectSettings *project_settings = ProjectSettings::get_singleton();
-	if (!project_settings) {
-		return path;
-	}
-
-	String localized = project_settings->localize_path(path).replace("\\", "/").simplify_path();
-	return localized.begins_with("res://") ? localized : path;
 }
 
 String render_default_template(const String &p_class_name, const String &p_base_name, bool p_tool) {
@@ -658,10 +634,7 @@ PackedStringArray TypeScriptLanguage::_get_string_delimiters() const {
 }
 
 PackedStringArray TypeScriptLanguage::_get_recognized_extensions() const {
-	PackedStringArray arr;
-	arr.push_back(String("ts"));
-	arr.push_back(String("tsx"));
-	return arr;
+	return typescript_script_extensions();
 }
 
 Ref<Script> TypeScriptLanguage::_make_template(const String &p_template, const String &p_class_name, const String &p_base_class_name) const {
@@ -791,21 +764,9 @@ Dictionary TypeScriptLanguage::_validate(const String &p_script, const String &p
 }
 
 String TypeScriptLanguage::_validate_path(const String &p_path) const {
-	String path = normalize_resource_script_path(p_path);
-	if (path.is_empty()) {
-		return "Script path cannot be empty.";
-	}
-	if (!path.begins_with("res://")) {
-		return "TypeScript scripts must be saved under res://.";
-	}
-	if (path_has_parent_segment(path)) {
-		return "TypeScript script paths cannot contain parent-directory segments.";
-	}
-	String ext = path.get_extension().to_lower();
-	if (ext != String("ts") && ext != String("tsx")) {
-		return "TypeScript script paths must end with .ts or .tsx.";
-	}
-	return String();
+	String path, error;
+	normalize_typescript_source_path(p_path, path, &error);
+	return error;
 }
 
 Object *TypeScriptLanguage::_create_script() const {
@@ -1021,8 +982,8 @@ bool TypeScriptLanguage::_handles_global_class_type(const String &p_type) const 
 
 Dictionary TypeScriptLanguage::_get_global_class_name(const String &p_path) const {
 	Dictionary d;
-	String path = normalize_resource_script_path(p_path);
-	if (!_validate_path(path).is_empty()) {
+	String path;
+	if (!normalize_typescript_source_path(p_path, path)) {
 		return d;
 	}
 
@@ -1052,9 +1013,11 @@ Dictionary TypeScriptLanguage::_get_global_class_name(const String &p_path) cons
 	if (!ts_node_is_null(class_node)) {
 		StringName name = global_class_name_annotation(root_node, child_count, class_node, source);
 		if (name != StringName()) {
-			StringName class_name;
-			StringName base_type;
-			parse_global_class_metadata(class_node, source, class_name, base_type);
+			StringName base_type = typescript_global_base(path);
+			if (base_type.is_empty()) {
+				StringName class_name;
+				parse_global_class_metadata(class_node, source, class_name, base_type);
+			}
 			d["name"] = name;
 			d["base_type"] = base_type == StringName() ? StringName("RefCounted") : base_type;
 			d["icon_path"] = String();

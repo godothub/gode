@@ -23,9 +23,26 @@ def main():
 		ensure_extension_list(project, [
 			f"res://addons/{addon.name}/binary/gode.gdextension", "res://.godot/gode/gode_editor.gdextension"
 		], f"res://addons/{addon.name}/binary/gode_editor.gdextension.template")
-		result = subprocess.run([
-			str(resolve_godot(args.godot).resolve()), "--headless", "--path", str(project), "--script", "res://probe.gd"
-		], text=True, encoding="utf-8", errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+		# Populate Godot's global class cache before the project has any JS output.
+		(project / "native.ts").write_text("export { Node2D as EngineNode } from 'godot';", encoding="utf-8")
+		(project / "base.ts").write_text(
+			"import { EngineNode as Native } from './native';\n@Tool\nclass Helper extends Native {}\n"
+			"@GlobalClass\nexport default class GlobalBase extends Native {}",
+			encoding="utf-8",
+		)
+		(project / "barrel.ts").write_text("export {default} from './base';", encoding="utf-8")
+		(project / "child.ts").write_text(
+			"import Parent from './barrel';\nclass Local extends Parent {}\n@Tool\n@GlobalClass\nexport default class GlobalChild extends Local {}",
+			encoding="utf-8",
+		)
+		command = [str(resolve_godot(args.godot).resolve()), "--headless", "--path", str(project)]
+		scan = subprocess.run([*command, "--import"], text=True, encoding="utf-8", errors="replace",
+			stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+		if scan.returncode or non_leak_error_lines(scan.stdout):
+			print(scan.stdout)
+			return 1
+		result = subprocess.run([*command, "--script", "res://probe.gd"], text=True, encoding="utf-8", errors="replace",
+			stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
 		print(result.stdout)
 		if result.returncode or "[GodeProjectCompilerTest] passed" not in result.stdout or non_leak_error_lines(result.stdout) or leak_lines(result.stdout):
 			return 1

@@ -34,7 +34,6 @@ protected:
 	mutable godot::StringName global_class_name;
 	mutable godot::StringName class_name;
 	mutable godot::StringName base_class_name;
-	mutable godot::String base_script_path;
 	// The loader caches weak IDs. Keep intermediate bases alive while a child depends on them.
 	mutable godot::Ref<TypeScriptScript> imported_base;
 	mutable godot::HashMap<godot::StringName, godot::MethodInfo> methods;
